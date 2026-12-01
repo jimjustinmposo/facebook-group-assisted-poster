@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const state = { db: null, drafts: [], selected: null, queue: null, busy: false, groups: [], ready: false };
+const state = { db: null, drafts: [], selected: null, adDraft: null, queue: null, busy: false, groups: [], ready: false };
 const captionFor = (draft) => draft.description + '\n\nPrice: ' + draft.currency + ' ' + draft.price;
 const photosFor = (draft) => draft.images ?? [draft.image];
 const groupUrl = (id) => 'https://www.facebook.com/groups/' + id + '/';
@@ -28,7 +28,13 @@ async function workspaceRequest(operation = '', value) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'The local database request failed.');
+  if (!response.ok) {
+    if (response.status === 404 && result.error === 'Not found.' &&
+        ['select-draft', 'delete-draft'].includes(operation)) {
+      throw new Error('Groupbook is running an older server. Restart it and reload this page.');
+    }
+    throw new Error(result.error || 'The local database request failed.');
+  }
   return result;
 }
 
@@ -95,18 +101,48 @@ function renderDrafts() {
   for (const draft of state.drafts) {
     const card = document.createElement('article');
     card.className = 'draft';
-    card.setAttribute('aria-current', String(draft.id === state.selected?.id));
+    const active = draft.id === state.adDraft?.id;
+    card.setAttribute('aria-current', String(active));
     const image = new Image();
     image.src = photosFor(draft)[0].data;
     image.alt = '';
     const button = document.createElement('button');
+    button.className = 'draft-select';
     button.type = 'button';
     button.textContent = draft.currency + ' ' + draft.price;
+    button.setAttribute('aria-pressed', String(active));
+    if (active) {
+      const check = document.createElement('strong');
+      check.className = 'post-check';
+      check.textContent = '✓ Active post';
+      button.append(check);
+    }
     const description = document.createElement('span');
     description.textContent = draft.description;
     button.append(description);
-    button.addEventListener('click', () => selectDraft(draft));
-    card.append(image, button);
+    button.addEventListener('click', () => runQueueTask(async () => {
+      await workspaceRequest('select-draft', { id: draft.id });
+      state.adDraft = draft;
+      selectDraft(draft);
+    }, 'draft-status'));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'draft-delete';
+    remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', 'Delete saved post: ' + draft.description.slice(0, 80));
+    remove.addEventListener('click', () => {
+      if (!window.confirm('Delete this saved post?')) return;
+      runQueueTask(async () => {
+        const { queue, activeDraftId } = await workspaceRequest('delete-draft', { id: draft.id });
+        state.drafts = state.drafts.filter((item) => item.id !== draft.id);
+        state.queue = queue;
+        state.adDraft = state.drafts.find((item) => item.id === activeDraftId) ?? queue?.draft ?? null;
+        if (state.selected?.id === draft.id) selectDraft(state.adDraft);
+        else renderDrafts();
+        $('draft-status').textContent = 'Post deleted.';
+      }, 'draft-status');
+    });
+    card.append(image, button, remove);
     container.append(card);
   }
 }
@@ -160,6 +196,9 @@ function renderQueue() {
   $('import-groups').disabled = busy || !state.ready;
   $('open-workspace').disabled = busy || !state.ready;
   for (const id of ['prepare', 'posted', 'skip']) $(id).disabled = busy;
+  const hasDraft = Boolean(state.adDraft ?? queue?.draft);
+  $('prepare').disabled = busy || !hasDraft;
+  $('copy').disabled = !hasDraft;
   if (renderedQueue === queue) return;
   renderedQueue = queue;
   list.after(actions, status);
@@ -224,6 +263,7 @@ $('draft-form').addEventListener('submit', async (event) => {
     const draft = { id: selected?.id ?? crypto.randomUUID(), description, price, currency, images };
     await workspaceRequest('draft', draft);
     state.drafts = [draft, ...state.drafts.filter((item) => item.id !== draft.id)];
+    state.adDraft = draft;
     selectDraft(draft);
     $('draft-status').textContent = 'Post saved.';
   } catch (error) {
@@ -300,7 +340,7 @@ $('auto-post').addEventListener('click', () => runQueueTask(async () => {
 $('prepare').addEventListener('click', () => runQueueTask(async () => {
   $('queue-status').textContent = 'Opening Facebook and adding the caption and photos…';
   const result = await workspaceRequest('post-ad', {
-    draftId: state.queue.draft.id, groupId: activeGroup().id,
+    draftId: (state.adDraft ?? state.queue.draft).id, groupId: activeGroup().id,
   });
   $('queue-status').textContent = result.photoCount + ' photo(s) added. ' + (result.captionMatches
     ? 'Review the draft and publish it in Facebook.'
@@ -310,7 +350,7 @@ $('posted').addEventListener('click', () => runQueueTask(() => updateGroup('Subm
 $('skip').addEventListener('click', () => runQueueTask(() => updateGroup('Skipped')));
 $('copy').addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText(captionFor(state.queue.draft));
+    await navigator.clipboard.writeText(captionFor(state.adDraft ?? state.queue.draft));
     $('queue-status').textContent = 'Caption copied.';
   } catch { $('queue-status').textContent = 'Clipboard access failed. Copy the description from your saved post.'; }
 });
@@ -338,12 +378,13 @@ async function initialize() {
   try { await migrateBrowserStorage(); }
   catch { migrationFailed = true; }
   try {
-    const { drafts, groups, queue } = await workspaceRequest();
+    const { drafts, groups, queue, activeDraftId } = await workspaceRequest();
     state.drafts = drafts;
     state.queue = queue;
     state.ready = true;
     showGroupLinks(groups);
-    const previous = state.drafts.find((draft) => draft.id === state.queue?.draft.id);
+    const previous = state.drafts.find((draft) => draft.id === (activeDraftId ?? queue?.draft?.id));
+    state.adDraft = previous ?? queue?.draft ?? null;
     if (previous) selectDraft(previous);
     renderDrafts();
     renderQueue();

@@ -38,11 +38,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .status { margin:10px 0 0; overflow-wrap:anywhere; }
 .status:empty { display:none; }
 .drafts { display:grid; gap:10px; }
-.draft { display:grid; grid-template-columns:66px minmax(0,1fr); gap:12px; align-items:center; border:1px solid var(--line); padding:9px; border-radius:10px; }
+.draft { display:grid; grid-template-columns:66px minmax(0,1fr) auto; gap:12px; align-items:center; border:1px solid var(--line); padding:9px; border-radius:10px; }
 .draft[aria-current=true] { border-color:var(--green); background:#f3f8f4; }
 .draft img { border-radius:7px; width:66px; height:66px; object-fit:cover; }
-.draft button { width:100%; text-align:left; background:none; border:0; padding:3px; overflow-wrap:anywhere; }
+.draft-select { width:100%; text-align:left; background:none; border:0; padding:3px; overflow-wrap:anywhere; }
+.draft-delete { color:#8d302b; background:#fff6f5; border-color:#edd8d5; }
 .draft span { display:block; font-weight:400; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.post-check { display:inline-block; margin-left:10px; color:var(--green); font-size:.85rem; }
 ol { padding-left:24px; overflow-wrap:anywhere; }
 li { margin:7px 0; }
 #queue-actions { margin:10px 0 14px; }
@@ -87,6 +89,7 @@ li { margin:7px 0; }
       </section>
       <section class="panel" aria-labelledby="library-heading">
         <h2 id="library-heading">Saved posts</h2>
+        <p class="help">The checked post is used each time you click Post ads.</p>
         <div id="drafts" class="drafts"><p class="empty">Your saved posts will appear here.</p></div>
       </section>
     </div>

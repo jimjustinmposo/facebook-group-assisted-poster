@@ -88,8 +88,13 @@ function validGroup(group) {
 }
 
 function validQueue(queue) {
-  return validDraft(queue?.draft) && Array.isArray(queue.groups) && queue.groups.length <= 10000 &&
+  return Boolean(queue) && (queue.draft === null || validDraft(queue.draft)) &&
+    Array.isArray(queue.groups) && queue.groups.length <= 10000 &&
     queue.groups.every((group) => validGroup(group) && ['Pending', 'Skipped', 'Submitted'].includes(group.status));
+}
+
+function activeAd(workspace) {
+  return workspace.drafts.find((draft) => draft.id === workspace.activeDraftId) ?? workspace.queue?.draft;
 }
 
 function mergeById(existing, incoming) {
@@ -129,12 +134,26 @@ function startBrowserScan(manualGroups) {
 
 async function updateWorkspace(request, response, operation) {
   const value = await parseBody(request, ['groups', 'scan-groups'].includes(operation) ? 6_000_000 : 60_000_000);
-  if (adInProgress && operation === 'queue') {
-    return sendJson(response, 409, { error: 'Wait for the current Facebook action to finish before changing the queue.' });
+  if (adInProgress && ['queue', 'delete-draft'].includes(operation)) {
+    return sendJson(response, 409, { error: 'Wait for the current Facebook action to finish before changing the queue or deleting a post.' });
   }
   const workspace = readWorkspace();
   if (operation === 'draft' && validDraft(value)) {
     workspace.drafts = mergeById(workspace.drafts, [value]);
+    workspace.activeDraftId = value.id;
+  } else if (operation === 'select-draft' && workspace.drafts.some((draft) => draft.id === value?.id)) {
+    workspace.activeDraftId = value.id;
+  } else if (operation === 'delete-draft') {
+    if (!workspace.drafts.some((draft) => draft.id === value?.id)) {
+      return sendJson(response, 404, { error: 'That saved post no longer exists.' });
+    }
+    const activeId = activeAd(workspace)?.id;
+    workspace.drafts = workspace.drafts.filter((draft) => draft.id !== value.id);
+    const replacement = workspace.drafts.find((draft) => draft.id === activeId) ?? workspace.drafts[0];
+    if (activeId === value.id) workspace.activeDraftId = replacement?.id ?? null;
+    if (workspace.queue?.draft?.id === value.id) workspace.queue.draft = replacement ?? null;
+    writeWorkspace(workspace);
+    return sendJson(response, 200, { queue: workspace.queue, activeDraftId: activeAd(workspace)?.id ?? null });
   } else if (operation === 'queue' && validQueue(value)) {
     workspace.queue = value;
   } else if (['groups', 'scan-groups'].includes(operation) &&
@@ -226,11 +245,14 @@ const server = http.createServer(async (request, response) => {
       if (pathname === '/api/workspace/auto-post' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
         await parseBody(request);
-        const { queue } = readWorkspace();
+        const workspace = readWorkspace();
+        const { queue } = workspace;
         if (adInProgress) return sendJson(response, 409, { error: 'A Facebook action is already running.' });
         adInProgress = true;
         try {
-          const result = await submitOpenAds(validQueue(queue) ? queue : null, (groupId) => {
+          const draft = activeAd(workspace);
+          const postingQueue = validQueue(queue) && validDraft(draft) ? { ...queue, draft } : null;
+          const result = await submitOpenAds(postingQueue, (groupId) => {
             const workspace = readWorkspace();
             workspace.queue.groups.find((group) => group.id === groupId).status = 'Submitted';
             writeWorkspace(workspace);
@@ -242,17 +264,19 @@ const server = http.createServer(async (request, response) => {
       }
       if (pathname === '/api/workspace/post-ad' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
-        const { draftId, groupId } = await parseBody(request);
-        const { queue } = readWorkspace();
+        const { draftId, groupId } = (await parseBody(request)) ?? {};
+        const workspace = readWorkspace();
+        const { queue } = workspace;
+        const draft = activeAd(workspace);
         const group = queue?.groups.find((item) => item.status === 'Pending');
-        if (!group || group.id !== groupId || queue.draft.id !== draftId ||
-            !validGroup(group) || !validDraft(queue.draft)) {
-          return sendJson(response, 409, { error: 'The saved queue changed. Refresh Groupbook before opening the next ad.' });
+        if (!group || group.id !== groupId || draft?.id !== draftId ||
+            !validGroup(group) || !validDraft(draft)) {
+          return sendJson(response, 409, { error: 'The queue or selected post changed. Reload Groupbook before opening the next ad.' });
         }
         if (adInProgress) return sendJson(response, 409, { error: 'An ad is already being prepared in Chrome.' });
         adInProgress = true;
         try {
-          return sendJson(response, 200, await prepareFacebookAd(group, queue.draft));
+          return sendJson(response, 200, await prepareFacebookAd(group, draft));
         } catch (error) {
           return sendJson(response, 502, { error: /^(page|locator|browserContext)\./.test(error.message)
             ? 'Groupbook could not finish preparing the draft. Check the Facebook tab before retrying.'
@@ -261,7 +285,7 @@ const server = http.createServer(async (request, response) => {
           adInProgress = false;
         }
       }
-      const operation = /^\/api\/workspace\/(draft|queue|groups|scan-groups|import)$/.exec(pathname)?.[1];
+      const operation = /^\/api\/workspace\/(draft|select-draft|delete-draft|queue|groups|scan-groups|import)$/.exec(pathname)?.[1];
       if (request.method === 'POST' && operation &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
         return await updateWorkspace(request, response, operation);

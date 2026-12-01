@@ -176,14 +176,20 @@ test('local group API and scan validation', async (suite) => {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
       });
       assert.equal((await fetch(base + '/api/workspace/queue', options(queue))).status, 200);
+      const selectedAd = { ...queue.draft, id: 'different-ad', description: '  Selected ad\n\n  • Exact format', price: '12.00' };
+      assert.equal((await fetch(base + '/api/workspace/draft', options(selectedAd))).status, 200);
+      assert.equal((await fetch(base + '/api/workspace/select-draft', options({ id: queue.draft.id }))).status, 200);
+      assert.equal((await fetch(base + '/api/workspace/select-draft', options({ id: selectedAd.id }))).status, 200);
+      assert.equal((await (await fetch(base + '/api/workspace')).json()).activeDraftId, selectedAd.id);
       const endpoint = base + '/api/workspace/post-ad';
       assert.equal((await fetch(endpoint, options({ draftId: queue.draft.id, groupId: 'wrong' }))).status, 409);
-      const prepared = await fetch(endpoint, options({ draftId: queue.draft.id, groupId: pending.id }));
+      assert.equal((await fetch(endpoint, options({ draftId: queue.draft.id, groupId: pending.id }))).status, 409);
+      const prepared = await fetch(endpoint, options({ draftId: selectedAd.id, groupId: pending.id }));
       assert.equal(prepared.status, 200);
       assert.deepEqual(await prepared.json(), { photoCount: 2, captionMatches: true });
       assert.equal(openedUrl, 'https://www.facebook.com/groups/first-scan/');
       assert.equal(composerOpened, true);
-      assert.equal(caption, queue.draft.description + '\n\nPrice: AED 2.00');
+      assert.equal(caption, selectedAd.description + '\n\nPrice: AED 12.00');
       assert.equal(attachments.length, 2);
       assert.equal(attachments[0].mimeType, 'image/png');
       assert.equal(attachments[0].buffer.toString('base64'), 'AAAA');
@@ -236,6 +242,21 @@ test('local group API and scan validation', async (suite) => {
       assert.equal(batchResult.submitted, 4);
       assert.equal(batchResult.skipped, 1);
       assert.ok(batchResult.queue.groups.every(({ status }) => status === 'Submitted'));
+
+      const deleteDraft = async (id) => {
+        const response = await fetch(base + '/api/workspace/delete-draft', options({ id }));
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      assert.ok((await deleteDraft(selectedAd.id)).activeDraftId);
+      await deleteDraft('old');
+      const deleted = await deleteDraft(queue.draft.id);
+      assert.equal(deleted.activeDraftId, null);
+      assert.equal(deleted.queue.draft, null);
+      assert.deepEqual(deleted.queue.groups, batchResult.queue.groups);
+      const finalWorkspace = await (await fetch(base + '/api/workspace')).json();
+      assert.deepEqual(finalWorkspace.drafts, []);
+      assert.equal(finalWorkspace.groups.length, result.groups.length);
     } finally {
       chromium.launchPersistentContext = launch;
     }
