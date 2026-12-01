@@ -1,0 +1,4 @@
+@echo off
+echo npm.cmd install
+echo npm.cmd start
+pause

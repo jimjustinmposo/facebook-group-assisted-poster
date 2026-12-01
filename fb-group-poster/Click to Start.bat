@@ -1,5 +1,8 @@
 @echo off
-echo Set-Location 'C:\Users\jimju\OneDrive\Documents\fb autopost\fb-group-poster'
-echo npm.cmd install
-echo npm.cmd start
-pause
+cd /d "%~dp0"
+
+start cmd /k "npm.cmd install && npm.cmd start"
+
+timeout /t 2 /nobreak >nul
+
+start "" http://localhost:3000
