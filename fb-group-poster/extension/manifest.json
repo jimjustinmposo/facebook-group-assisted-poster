@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Groupbook Draft Assistant",
+  "version": "1.4.1",
+  "description": "Prepares saved drafts in Facebook group composers for review.",
+  "permissions": ["scripting"],
+  "host_permissions": ["https://www.facebook.com/groups/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Open Groupbook scanner" },
+  "externally_connectable": { "matches": ["http://127.0.0.1/*", "http://localhost/*"] },
+  "content_scripts": [{
+    "matches": ["http://localhost/*", "http://127.0.0.1/*"],
+    "js": ["bridge.js"]
+  }]
+}

@@ -1,0 +1,213 @@
+const { setTimeout: delay } = require('node:timers/promises');
+const { chromium } = require('playwright-core');
+const { readJoinedGroupsPage } = require('./extension/read-groups');
+
+const joinedUrl = 'https://www.facebook.com/groups/joins/';
+const isJoined = (value) => /^https:\/\/www\.facebook\.com\/groups\/joins\/?(?:[?#].*)?$/.test(value);
+const needsLogin = (value) => /^https:\/\/www\.facebook\.com\/(?:login(?:\.php)?|checkpoint|two_step_verification)(?:[/?#]|$)/.test(value);
+let browserPromise;
+
+async function getBrowser(profile) {
+  if (!browserPromise) {
+    browserPromise = chromium.launchPersistentContext(profile, {
+      channel: process.env.GROUPBOOK_BROWSER || 'chrome',
+      headless: false,
+      viewport: null,
+      timeout: 20000,
+    }).then((context) => {
+      context.once('close', () => { browserPromise = undefined; });
+      return context;
+    }).catch(() => {
+      browserPromise = undefined;
+      throw new Error('Groupbook could not open its Chrome workspace. Check that Chrome is installed, then retry.');
+    });
+  }
+  return browserPromise;
+}
+
+function isBrowserOpen() {
+  return Boolean(browserPromise);
+}
+
+async function openBrowserWorkspace(profile, localUrl) {
+  const context = await getBrowser(profile);
+  const pages = context.pages();
+  const page = pages.find((item) => item.url() === localUrl) ??
+    pages.find((item) => item.url() === 'about:blank') ?? await context.newPage();
+  if (page.url() !== localUrl) await page.goto(localUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+  await page.bringToFront();
+}
+
+function currentBrowser() {
+  if (!browserPromise) {
+    throw new Error('Open the Chrome workspace first and keep it open. Groupbook will add Facebook tabs to that window.');
+  }
+  return browserPromise;
+}
+
+async function collectGroups(page, progress, { pause = delay, time = Date.now } = {}) {
+  const groups = new Map();
+  const deadline = time() + 180000;
+  const initialWait = time() + 20000;
+  let stable = 0;
+  while (!page.isClosed() && time() < deadline) {
+    if (!isJoined(page.url())) break;
+    const batch = await page.evaluate(readJoinedGroupsPage);
+    if (batch.error) break;
+    const previous = groups.size;
+    for (const group of batch.groups) {
+      const key = group.id.toLowerCase();
+      if (!groups.has(key) || groups.get(key).name === groups.get(key).id) groups.set(key, group);
+    }
+    if (groups.size !== previous) progress('Scanning Facebook… ' + groups.size + ' links found.');
+    if (!groups.size && time() >= initialWait) break;
+    const countReached = !batch.expectedCount || groups.size >= batch.expectedCount;
+    if (batch.atEnd && groups.size && previous === groups.size) stable += 1;
+    else stable = 0;
+    if (stable >= (countReached ? 10 : 25)) return { groups: [...groups.values()], partial: !countReached };
+    await pause(600);
+  }
+  if (!groups.size) throw new Error('No group links were found. Check that the Facebook tab shows your joined groups.');
+  return { groups: [...groups.values()], partial: true };
+}
+
+async function scanFacebookGroups(progress) {
+  const context = await currentBrowser();
+  const page = await context.newPage();
+  await page.bringToFront();
+  await page.goto(joinedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  if (!isJoined(page.url())) {
+    progress('Sign in to Facebook in the Chrome tab that opened. Groupbook will continue automatically.');
+    let attemptedReturn = false;
+    const deadline = Date.now() + 300000;
+    while (!isJoined(page.url()) && Date.now() < deadline && !page.isClosed()) {
+      const current = new URL(page.url());
+      if (!attemptedReturn && current.origin === 'https://www.facebook.com' && !needsLogin(current.href)) {
+        const loginForm = await page.locator('input[type="password"]').first().isVisible();
+        if (!loginForm) {
+          attemptedReturn = true;
+          await page.goto(joinedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        }
+      }
+      if (!isJoined(page.url())) await delay(1000);
+    }
+  }
+  if (page.isClosed()) throw new Error('The Facebook tab was closed. Click Scan groups to open it again.');
+  if (!isJoined(page.url())) throw new Error('Facebook sign-in did not finish. Sign in and click Scan groups again.');
+  progress('Scanning the joined-groups list…');
+  return collectGroups(page, progress);
+}
+
+async function prepareFacebookAd(group, draft) {
+  const context = await currentBrowser();
+  const caption = draft.description + '\n\nPrice: ' + draft.currency + ' ' + draft.price;
+  const photos = draft.images ?? [draft.image];
+  const files = photos.map(({ data }, index) => {
+    const [, mimeType, encoded] = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(data);
+    return {
+      name: 'groupbook-' + (index + 1) + '.' + mimeType.split('/')[1],
+      mimeType,
+      buffer: Buffer.from(encoded, 'base64'),
+    };
+  });
+
+  const page = await context.newPage();
+  const destination = new URL('https://www.facebook.com/groups/' + group.id + '/');
+  await page.bringToFront();
+  await page.goto(destination.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+  function verifyDestination() {
+    const current = new URL(page.url());
+    if (current.origin !== destination.origin ||
+        current.pathname.replace(/\/$/, '').toLowerCase() !== destination.pathname.slice(0, -1).toLowerCase()) {
+      throw new Error('Facebook opened a different page. Sign in if prompted, or check the saved group link, then try Post ads again.');
+    }
+  }
+
+  verifyDestination();
+  const trigger = page.getByRole('button', { name: /^(write something[. …]*|create post)$/i }).first();
+  await trigger.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {
+    throw new Error('Facebook opened the group, but Groupbook could not find its post composer. Check whether you can post in that group.');
+  });
+  verifyDestination();
+  await trigger.click({ timeout: 5000 });
+  const editable = page.locator('[contenteditable="true"][role="textbox"]:visible');
+  const composer = page.getByRole('dialog').filter({ has: editable }).last();
+  const editor = composer.locator('[contenteditable="true"][role="textbox"]:visible');
+  await editor.waitFor({ state: 'visible', timeout: 10000 });
+  verifyDestination();
+  if (await editor.textContent({ timeout: 5000 })) {
+    throw new Error('The Facebook composer already contains text. Check the draft before making changes.');
+  }
+  await editor.focus({ timeout: 5000 });
+  await page.keyboard.insertText(caption);
+  const renderedCaption = await editor.innerText({ timeout: 5000 });
+
+  const input = composer.locator('input[type="file"]')
+    .and(composer.locator('input[accept*="image"], input[accept*=".jpg"], input[accept*=".png"], input[accept*=".jpeg"], input:not([accept])'))
+    .and(composer.locator(files.length > 1 ? 'input[multiple]' : 'input')).first();
+  if (!await input.count()) {
+    const photoButton = composer.getByRole('button', { name: /^(add )?photo\s*\/\s*video$/i }).first();
+    if (await photoButton.isVisible()) await photoButton.click({ timeout: 5000 });
+  }
+  await input.waitFor({ state: 'attached', timeout: 7000 }).catch(() => {
+    throw new Error('The Facebook composer opened, but Groupbook could not find its photo picker. Use Facebook’s photo button to attach your photos.');
+  });
+  verifyDestination();
+  await input.setInputFiles(files, { timeout: 10000 });
+  return {
+    photoCount: files.length,
+    captionMatches: renderedCaption.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ') === caption,
+  };
+}
+
+async function submitOpenAds(queue, recordSubmission) {
+  const context = await currentBrowser();
+  const caption = queue && queue.draft.description + '\n\nPrice: ' + queue.draft.currency + ' ' + queue.draft.price;
+  const groups = new Map((queue?.groups ?? []).filter((group) => group.status === 'Pending')
+    .map((group) => [group.id.toLowerCase(), group]));
+  const result = { submitted: 0, skipped: 0, unconfirmed: [] };
+  for (const page of context.pages()) {
+    const destination = new URL(page.url());
+    const id = /^\/groups\/([\w.-]+)(?:\/|$)/i.exec(destination.pathname)?.[1].toLowerCase();
+    if (!id || ['feed', 'discover', 'joins', 'create'].includes(id) ||
+        destination.origin !== 'https://www.facebook.com' || page.isClosed()) continue;
+    const group = groups.get(id);
+
+    const editorSelector = '[contenteditable="true"]:visible';
+    const dialogs = page.getByRole('dialog').filter({ has: page.getByText('Create post', { exact: true }) });
+    let clicked = false;
+    try {
+      await page.bringToFront();
+      if (await dialogs.count() !== 1) { result.skipped += 1; continue; }
+      const post = dialogs.getByRole('button', { name: 'Post', exact: true });
+      if (await post.count() !== 1 || !await post.isEnabled({ timeout: 2000 })) {
+        result.skipped += 1;
+        continue;
+      }
+      const visibleCaption = group
+        ? await dialogs.locator(editorSelector).first().innerText({ timeout: 2000 }).catch(() => '')
+        : '';
+      const composer = await dialogs.elementHandle({ timeout: 2000 });
+      if (page.url() !== destination.href) { result.skipped += 1; continue; }
+      clicked = true;
+      await post.click({ timeout: 5000 });
+      await composer.waitForElementState('hidden', { timeout: 15000 });
+      if (new URL(page.url()).origin !== destination.origin) throw new Error('Facebook changed pages.');
+      result.submitted += 1;
+      if (group && visibleCaption.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ') === caption) {
+        recordSubmission(group.id);
+        groups.delete(id);
+      }
+    } catch {
+      if (clicked) {
+        result.unconfirmed.push(group?.name ?? destination.pathname);
+        continue;
+      }
+      result.skipped += 1;
+    }
+  }
+  return result;
+}
+
+module.exports = { scanFacebookGroups, collectGroups, prepareFacebookAd, submitOpenAds, openBrowserWorkspace, isBrowserOpen };

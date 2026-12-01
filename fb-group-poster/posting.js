@@ -1,0 +1,363 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const state = { db: null, drafts: [], selected: null, queue: null, busy: false, groups: [], ready: false };
+const captionFor = (draft) => draft.description + '\n\nPrice: ' + draft.currency + ' ' + draft.price;
+const photosFor = (draft) => draft.images ?? [draft.image];
+const groupUrl = (id) => 'https://www.facebook.com/groups/' + id + '/';
+const scanImport = takeScanImport();
+
+function takeScanImport() {
+  const encoded = new URLSearchParams(location.hash.slice(1)).get('import-groups');
+  if (encoded === null) return null;
+  history.replaceState(history.state, '', location.pathname + location.search);
+  try {
+    const groups = JSON.parse(encoded);
+    if (!Array.isArray(groups) || groups.length === 0 || groups.length > 10000 ||
+        !groups.every((group) => typeof group?.id === 'string' &&
+          /^[\w.-]{1,200}$/.test(group.id) && parseGroup(groupUrl(group.id)) === group.id &&
+          typeof group.name === 'string' && group.name.length <= 300)) return [];
+    return groups.map(({ id, name }) => ({ id, name }));
+  } catch {
+    return [];
+  }
+}
+
+async function workspaceRequest(operation = '', value) {
+  const response = await fetch('/api/workspace' + (operation ? '/' + operation : ''), value === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'The local database request failed.');
+  return result;
+}
+
+function openDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('groupbook-posts', 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('drafts', { keyPath: 'id' });
+      request.result.createObjectStore('queue');
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function databaseAction(store, mode, action) {
+  return new Promise((resolve, reject) => {
+    const transaction = state.db.transaction(store, mode);
+    const request = action(transaction.objectStore(store));
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onabort = () => reject(transaction.error);
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+function readImage(file) {
+  return new Promise((resolve, reject) => {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      reject(new Error('Choose a PNG, JPEG or WebP image up to 5 MB.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => resolve({ data: reader.result, name: file.name });
+    reader.onerror = () => reject(new Error('The image could not be read.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function selectDraft(draft) {
+  state.selected = draft;
+  $('draft-form').reset();
+  $('description').value = draft?.description ?? '';
+  $('price').value = draft?.price ?? '';
+  $('currency').value = draft?.currency ?? 'AED';
+  $('image').required = !draft;
+  $('draft-heading').textContent = draft ? 'Edit saved post' : 'New post';
+  $('save').textContent = draft ? 'Save changes' : 'Save post';
+  $('new-post').hidden = !draft;
+  $('build-queue').disabled = !draft || !state.ready || state.busy;
+  $('draft-status').textContent = draft ? photosFor(draft).length +
+    ' saved photo(s). Select files to replace the full set.' : '';
+  renderDrafts();
+}
+
+function renderDrafts() {
+  const container = $('drafts');
+  container.replaceChildren();
+  if (!state.drafts.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = 'Your saved posts will appear here.';
+    container.append(empty);
+  }
+  for (const draft of state.drafts) {
+    const card = document.createElement('article');
+    card.className = 'draft';
+    card.setAttribute('aria-current', String(draft.id === state.selected?.id));
+    const image = new Image();
+    image.src = photosFor(draft)[0].data;
+    image.alt = '';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = draft.currency + ' ' + draft.price;
+    const description = document.createElement('span');
+    description.textContent = draft.description;
+    button.append(description);
+    button.addEventListener('click', () => selectDraft(draft));
+    card.append(image, button);
+    container.append(card);
+  }
+}
+
+function parseGroup(link) {
+  const url = new URL(link);
+  const match = /^\/groups\/([\w.-]{1,200})\/?$/.exec(url.pathname);
+  if (url.protocol !== 'https:' || !['www.facebook.com', 'facebook.com', 'm.facebook.com'].includes(url.host) ||
+      url.username || url.password || !match || ['.', '..', 'feed', 'discover', 'create', 'joins'].includes(match[1].toLowerCase())) {
+    throw new Error('Use a direct Facebook group link, such as https://www.facebook.com/groups/example.');
+  }
+  return match[1];
+}
+
+function groupsFromField() {
+  const names = new Map(state.groups.map((group) => [group.id.toLowerCase(), group.name]));
+  const groups = new Map();
+  for (const link of $('links').value.split('\n').map((line) => line.trim()).filter(Boolean)) {
+    let id;
+    try { id = parseGroup(link); }
+    catch { throw new Error('Use direct Facebook group links, one per line.'); }
+    const key = id.toLowerCase();
+    groups.set(key, { id, name: names.get(key) || id });
+  }
+  return [...groups.values()];
+}
+
+function showGroupLinks(groups) {
+  state.groups = groups;
+  $('links').value = groups.map((group) => groupUrl(group.id)).join('\n');
+}
+
+function activeGroup() {
+  return state.queue?.groups.find((group) => group.status === 'Pending');
+}
+
+let renderedQueue;
+function renderQueue() {
+  const { queue, busy } = state;
+  const group = activeGroup();
+  const list = $('queue-list');
+  const actions = $('queue-actions');
+  const status = $('queue-status');
+  $('queue-empty').hidden = Boolean(queue);
+  list.hidden = !queue;
+  actions.hidden = !group;
+  $('build-queue').disabled = !state.selected || busy || !state.ready;
+  $('scan-groups').disabled = $('save-links').disabled = $('links').readOnly = busy || !state.ready;
+  $('refresh-groups').disabled = busy || !state.ready || !queue?.groups.length;
+  $('auto-post').disabled = busy || !state.ready;
+  $('import-groups').disabled = busy || !state.ready;
+  $('open-workspace').disabled = busy || !state.ready;
+  for (const id of ['prepare', 'posted', 'skip']) $(id).disabled = busy;
+  if (renderedQueue === queue) return;
+  renderedQueue = queue;
+  list.after(actions, status);
+  list.replaceChildren();
+  if (!queue) return;
+  for (const item of queue.groups) {
+    const row = document.createElement('li');
+    row.textContent = item.name + ' · ' + item.status;
+    if (item === group) {
+      row.setAttribute('aria-current', 'step');
+      row.append(actions, status);
+    }
+    list.append(row);
+  }
+  if (!group) return;
+  $('open-group').href = groupUrl(group.id);
+}
+
+async function saveQueue(queue) {
+  await workspaceRequest('queue', queue);
+  state.queue = queue;
+}
+
+async function updateGroup(status) {
+  const next = structuredClone(state.queue);
+  next.groups.find((group) => group.id === activeGroup().id).status = status;
+  await saveQueue(next);
+  $('queue-status').textContent = activeGroup() ? 'Ready for the next group.' : 'Queue complete.';
+}
+
+async function runQueueTask(task, status = 'queue-status') {
+  if (state.busy) return;
+  state.busy = true;
+  renderQueue();
+  try { await task(); }
+  catch (error) { $(status).textContent = error.message; }
+  finally {
+    state.busy = false;
+    renderQueue();
+  }
+}
+
+$('new-post').addEventListener('click', () => selectDraft(null));
+$('draft-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const selected = state.selected;
+  const description = $('description').value;
+  if (!description.trim()) {
+    $('draft-status').textContent = 'Enter a description.';
+    return;
+  }
+  const files = [...$('image').files];
+  const price = Number($('price').value).toFixed(2);
+  const currency = $('currency').value.toUpperCase();
+  $('save').disabled = true;
+  try {
+    if (!state.ready) throw new Error('Local post storage is unavailable.');
+    if (files.length > 8 || files.reduce((total, file) => total + file.size, 0) > 20 * 1024 * 1024) {
+      throw new Error('Choose up to 8 photos and 20 MB total.');
+    }
+    const images = files.length ? await Promise.all(files.map(readImage)) : photosFor(selected);
+    const draft = { id: selected?.id ?? crypto.randomUUID(), description, price, currency, images };
+    await workspaceRequest('draft', draft);
+    state.drafts = [draft, ...state.drafts.filter((item) => item.id !== draft.id)];
+    selectDraft(draft);
+    $('draft-status').textContent = 'Post saved.';
+  } catch (error) {
+    $('draft-status').textContent = error.message;
+  } finally { $('save').disabled = false; }
+});
+
+$('queue-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!state.selected) return;
+  runQueueTask(async () => {
+    const groups = groupsFromField();
+    if (!groups.length) throw new Error('Scan or paste at least one Facebook group.');
+    if (activeGroup() && !window.confirm('Replace the current posting queue? Your saved posts will still be available.')) return;
+    const draft = state.selected;
+    showGroupLinks((await workspaceRequest('groups', groups)).groups);
+    await saveQueue({ draft, groups: groups.map((group) => ({ ...group, status: 'Pending' })) });
+    $('queue-status').textContent = 'Queue ready. Select Post ads to open the next group.';
+  });
+});
+
+$('save-links').addEventListener('click', () => runQueueTask(async () => {
+  showGroupLinks((await workspaceRequest('groups', groupsFromField())).groups);
+  $('groups-status').textContent = state.groups.length + ' group link(s) saved locally.';
+}, 'groups-status'));
+
+$('import-groups').addEventListener('click', () => runQueueTask(async () => {
+  showGroupLinks((await workspaceRequest('scan-groups', scanImport)).groups);
+  $('import-groups').hidden = true;
+  $('groups-status').textContent = state.groups.length + ' group link(s) saved locally.';
+}, 'groups-status'));
+
+const scanGroups = () => runQueueTask(async () => {
+  $('groups-status').textContent = 'Opening Facebook in Chrome…';
+  let result = await workspaceRequest('browser-scan', groupsFromField());
+  while (result.state === 'running') {
+    $('groups-status').textContent = result.message;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    result = await workspaceRequest('browser-scan');
+  }
+  if (result.state !== 'complete') throw new Error(result.message || 'The scan stopped. Click Scan groups to retry.');
+  showGroupLinks(result.groups);
+  $('groups-status').textContent = 'Found ' + result.found + ' group link(s). ' +
+    state.groups.length + ' saved locally.' + (result.partial ? ' Facebook may have more groups to load.' : '');
+}, 'groups-status');
+
+$('scan-groups').addEventListener('click', scanGroups);
+$('refresh-groups').addEventListener('click', () => runQueueTask(async () => {
+  const { queue } = await workspaceRequest('reset-queue', {});
+  state.queue = queue;
+  $('queue-status').textContent = '';
+  $('groups-status').textContent = 'All ' + queue.groups.length + ' groups are back to Pending.';
+}, 'groups-status'));
+$('open-workspace').addEventListener('click', () => runQueueTask(async () => {
+  await workspaceRequest('browser-session', {});
+  $('groups-status').textContent = 'Chrome workspace opened. Click Scan groups or Post ads there.';
+}, 'groups-status'));
+
+$('auto-post').addEventListener('click', () => runQueueTask(async () => {
+  $('auto-post-status').textContent = 'Checking open Facebook group tabs and submitting drafts one at a time…';
+  const result = await workspaceRequest('auto-post', {});
+  state.queue = result.queue;
+  $('queue-status').textContent = '';
+  if (result.unconfirmed?.length) {
+    $('auto-post-status').textContent = 'Submitted ' + result.submitted + '. Check these tabs in Facebook before retrying: ' +
+      result.unconfirmed.join(', ') + '.';
+  } else {
+    $('auto-post-status').textContent = result.submitted
+      ? 'Submitted ' + result.submitted + ' draft(s).' + (result.skipped ? ' Skipped ' + result.skipped + ' tab(s) without a ready composer.' : '')
+      : 'No open Facebook group composer had a ready Post button.';
+  }
+}, 'auto-post-status'));
+
+$('prepare').addEventListener('click', () => runQueueTask(async () => {
+  $('queue-status').textContent = 'Opening Facebook and adding the caption and photos…';
+  const result = await workspaceRequest('post-ad', {
+    draftId: state.queue.draft.id, groupId: activeGroup().id,
+  });
+  $('queue-status').textContent = result.photoCount + ' photo(s) added. ' + (result.captionMatches
+    ? 'Review the draft and publish it in Facebook.'
+    : 'Facebook may have changed the caption formatting. Compare it with Copy caption before publishing.');
+}));
+$('posted').addEventListener('click', () => runQueueTask(() => updateGroup('Submitted')));
+$('skip').addEventListener('click', () => runQueueTask(() => updateGroup('Skipped')));
+$('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(captionFor(state.queue.draft));
+    $('queue-status').textContent = 'Caption copied.';
+  } catch { $('queue-status').textContent = 'Clipboard access failed. Copy the description from your saved post.'; }
+});
+
+async function migrateBrowserStorage() {
+  if (localStorage.getItem('groupbook-server-migration')) return;
+  state.db = await openDatabase();
+  try {
+    const [drafts, queue] = await Promise.all([
+      databaseAction('drafts', 'readonly', (store) => store.getAll()),
+      databaseAction('queue', 'readonly', (store) => store.get('active')),
+    ]);
+    for (const draft of drafts) await workspaceRequest('import', { drafts: [draft] });
+    if (queue) await workspaceRequest('import', { drafts: [], queue });
+    localStorage.setItem('groupbook-server-migration', '1');
+  } finally {
+    state.db.close();
+  }
+}
+
+async function initialize() {
+  $('save').disabled = true;
+  renderQueue();
+  let migrationFailed = false;
+  try { await migrateBrowserStorage(); }
+  catch { migrationFailed = true; }
+  try {
+    const { drafts, groups, queue } = await workspaceRequest();
+    state.drafts = drafts;
+    state.queue = queue;
+    state.ready = true;
+    showGroupLinks(groups);
+    const previous = state.drafts.find((draft) => draft.id === state.queue?.draft.id);
+    if (previous) selectDraft(previous);
+    renderDrafts();
+    renderQueue();
+    $('save').disabled = false;
+    if (scanImport?.length) {
+      $('import-groups').hidden = false;
+      $('groups-status').textContent = scanImport.length + ' scanned links are ready. Select Save scanned links to add them to your saved list.';
+    } else if (scanImport) {
+      $('groups-status').textContent = 'The scan could not be imported. Copy the links from the extension scanner.';
+    }
+    if (migrationFailed) $('draft-status').textContent = 'Older posts could not be imported. They remain in this browser.';
+  } catch {
+    $('draft-status').textContent = 'Could not connect to the local database. Check that Groupbook is running and refresh.';
+  }
+}
+
+initialize();

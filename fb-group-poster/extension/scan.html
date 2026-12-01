@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Groupbook | Scan Facebook groups</title>
+  <style>
+    body { font: 1rem system-ui, sans-serif; color: #182c28; background: #f3f6f3; margin: 0; }
+    main { max-width: 36rem; margin: 3rem auto; padding: 1.5rem; }
+    button { font: inherit; padding: .65rem 1rem; color: white; background: #255b49; border: 0; border-radius: .5rem; cursor: pointer; }
+    button:disabled { opacity: .6; }
+    textarea { box-sizing: border-box; width: 100%; font: inherit; }
+  </style>
+  <script src="scan.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Scan Facebook groups</h1>
+    <p>Sign in to Facebook in this browser. The scanner will open your joined groups and import their links into Groupbook.</p>
+    <button id="scan" type="button">Scan and save links</button>
+    <p id="status" role="status"></p>
+    <section id="results" hidden>
+      <label for="links">Found links</label>
+      <textarea id="links" rows="8" readonly></textarea>
+      <p>Keep this tab open until Groupbook confirms the import. You can also copy these links into Groupbook.</p>
+    </section>
+  </main>
+</body>
+</html>

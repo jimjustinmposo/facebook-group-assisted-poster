@@ -1,0 +1,16 @@
+{
+  "name": "group-scan-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small local dashboard for viewing Facebook groups returned by Meta's Graph API.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}

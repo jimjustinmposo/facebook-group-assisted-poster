@@ -1,0 +1,5 @@
+data/groups.json
+data/groups.json.tmp
+data/workspace.json
+data/workspace.json.tmp
+node_modules/
