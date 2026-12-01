@@ -2,7 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const state = { db: null, drafts: [], selected: null, adDraft: null, queue: null, busy: false, groups: [], ready: false };
-const captionFor = (draft) => draft.description + '\n\nPrice: ' + draft.currency + ' ' + draft.price;
+let duplicateResult;
 const photosFor = (draft) => draft.images ?? [draft.image];
 const groupUrl = (id) => 'https://www.facebook.com/groups/' + id + '/';
 const scanImport = takeScanImport();
@@ -179,26 +179,61 @@ function activeGroup() {
   return state.queue?.groups.find((group) => group.status === 'Pending');
 }
 
+function previousGroup() {
+  const groups = state.queue?.groups ?? [];
+  const current = groups.findIndex((group) => group.status === 'Pending');
+  return groups[(current === -1 ? groups.length : current) - 1];
+}
+
+function renderDuplicateCheck(group) {
+  const badge = $('duplicate-check');
+  if (!group) return;
+  const check = duplicateResult?.groupId === group.id ? duplicateResult : null;
+  const count = check?.count;
+  badge.dataset.result = count === 0 ? 'safe' : 'not-safe';
+  badge.textContent = count === 0 ? 'Safe' : 'Not safe';
+  badge.title = check?.waiting ? 'Open Chrome workspace to check'
+    : count === 0 ? 'Facebook confirms zero pending posts'
+    : count > 0 ? 'Facebook reports ' + count + ' pending post(s)'
+    : count === null ? 'Groupbook could not verify pending posts'
+    : 'Checking pending posts…';
+  if (check || !state.ready || state.busy) return;
+
+  const job = { groupId: group.id };
+  duplicateResult = job;
+  workspaceRequest('pending-posts', { groupId: group.id }).then(({ count: value }) => {
+    job.count = Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }).catch((error) => {
+    job.count = null;
+    job.waiting = error.message.startsWith('Open the Chrome workspace');
+  }).finally(() => {
+    if (duplicateResult === job && activeGroup()?.id === job.groupId) renderDuplicateCheck(group);
+  });
+}
+
 let renderedQueue;
 function renderQueue() {
   const { queue, busy } = state;
   const group = activeGroup();
+  const previous = previousGroup();
   const list = $('queue-list');
   const actions = $('queue-actions');
   const status = $('queue-status');
   $('queue-empty').hidden = Boolean(queue);
   list.hidden = !queue;
-  actions.hidden = !group;
+  actions.hidden = !group && !previous;
+  for (const id of ['prepare', 'open-group', 'duplicate-check', 'posted', 'skip']) $(id).hidden = !group;
   $('build-queue').disabled = !state.selected || busy || !state.ready;
   $('scan-groups').disabled = $('save-links').disabled = $('links').readOnly = busy || !state.ready;
   $('refresh-groups').disabled = busy || !state.ready || !queue?.groups.length;
   $('auto-post').disabled = busy || !state.ready;
+  $('previous-group').disabled = busy || !state.ready || !previous;
   $('import-groups').disabled = busy || !state.ready;
   $('open-workspace').disabled = busy || !state.ready;
   for (const id of ['prepare', 'posted', 'skip']) $(id).disabled = busy;
   const hasDraft = Boolean(state.adDraft ?? queue?.draft);
   $('prepare').disabled = busy || !hasDraft;
-  $('copy').disabled = !hasDraft;
+  renderDuplicateCheck(group);
   if (renderedQueue === queue) return;
   renderedQueue = queue;
   list.after(actions, status);
@@ -220,6 +255,7 @@ function renderQueue() {
 async function saveQueue(queue) {
   await workspaceRequest('queue', queue);
   state.queue = queue;
+  duplicateResult = undefined;
 }
 
 async function updateGroup(status) {
@@ -306,6 +342,7 @@ const scanGroups = () => runQueueTask(async () => {
   }
   if (result.state !== 'complete') throw new Error(result.message || 'The scan stopped. Click Scan groups to retry.');
   showGroupLinks(result.groups);
+  if (duplicateResult?.count === null) duplicateResult = undefined;
   $('groups-status').textContent = 'Found ' + result.found + ' group link(s). ' +
     state.groups.length + ' saved locally.' + (result.partial ? ' Facebook may have more groups to load.' : '');
 }, 'groups-status');
@@ -314,11 +351,13 @@ $('scan-groups').addEventListener('click', scanGroups);
 $('refresh-groups').addEventListener('click', () => runQueueTask(async () => {
   const { queue } = await workspaceRequest('reset-queue', {});
   state.queue = queue;
+  duplicateResult = undefined;
   $('queue-status').textContent = '';
   $('groups-status').textContent = 'All ' + queue.groups.length + ' groups are back to Pending.';
 }, 'groups-status'));
 $('open-workspace').addEventListener('click', () => runQueueTask(async () => {
   await workspaceRequest('browser-session', {});
+  if (duplicateResult?.count === null) duplicateResult = undefined;
   $('groups-status').textContent = 'Chrome workspace opened. Click Scan groups or Post ads there.';
 }, 'groups-status'));
 
@@ -326,6 +365,7 @@ $('auto-post').addEventListener('click', () => runQueueTask(async () => {
   $('auto-post-status').textContent = 'Checking open Facebook group tabs and submitting drafts one at a time…';
   const result = await workspaceRequest('auto-post', {});
   state.queue = result.queue;
+  duplicateResult = undefined;
   $('queue-status').textContent = '';
   if (result.unconfirmed?.length) {
     $('auto-post-status').textContent = 'Submitted ' + result.submitted + '. Check these tabs in Facebook before retrying: ' +
@@ -344,16 +384,18 @@ $('prepare').addEventListener('click', () => runQueueTask(async () => {
   });
   $('queue-status').textContent = result.photoCount + ' photo(s) added. ' + (result.captionMatches
     ? 'Review the draft and publish it in Facebook.'
-    : 'Facebook may have changed the caption formatting. Compare it with Copy caption before publishing.');
+    : 'Facebook may have changed the caption formatting. Compare it with the saved description before publishing.');
 }));
 $('posted').addEventListener('click', () => runQueueTask(() => updateGroup('Submitted')));
 $('skip').addEventListener('click', () => runQueueTask(() => updateGroup('Skipped')));
-$('copy').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(captionFor(state.adDraft ?? state.queue.draft));
-    $('queue-status').textContent = 'Caption copied.';
-  } catch { $('queue-status').textContent = 'Clipboard access failed. Copy the description from your saved post.'; }
-});
+$('previous-group').addEventListener('click', () => runQueueTask(async () => {
+  const previous = previousGroup();
+  if (!previous) return;
+  const next = structuredClone(state.queue);
+  next.groups.find((group) => group.id === previous.id).status = 'Pending';
+  await saveQueue(next);
+  $('queue-status').textContent = previous.name + ' is back to Pending.';
+}));
 
 async function migrateBrowserStorage() {
   if (localStorage.getItem('groupbook-server-migration')) return;

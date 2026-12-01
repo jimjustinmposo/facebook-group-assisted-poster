@@ -210,4 +210,48 @@ async function submitOpenAds(queue, recordSubmission) {
   return result;
 }
 
-module.exports = { scanFacebookGroups, collectGroups, prepareFacebookAd, submitOpenAds, openBrowserWorkspace, isBrowserOpen };
+async function checkPendingPosts(group) {
+  const context = await currentBrowser();
+  const page = await context.newPage();
+  try {
+    const target = new URL('https://www.facebook.com/groups/' + group.id + '/my_pending_content/');
+    await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    const deadline = Date.now() + 9000;
+    while (!page.isClosed() && Date.now() < deadline) {
+      const current = new URL(page.url());
+      if (current.origin !== target.origin ||
+          current.pathname.replace(/\/$/, '').toLowerCase() !== target.pathname.slice(0, -1).toLowerCase()) break;
+      const empty = page.getByText(/^No posts to show[.!]?$/i);
+      if (await empty.filter({ visible: true }).count()) return { count: 0 };
+      const count = await page.evaluate(readPendingPostCount);
+      if (count !== null) return { count };
+      await delay(400);
+    }
+    return { count: null };
+  } catch {
+    return { count: null };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+function readPendingPostCount() {
+  const main = document.querySelector('main, [role="main"]');
+  if (!main) return null;
+  const visible = (element) => element.getClientRects().length > 0;
+  const labels = [...main.querySelectorAll('h1, h2, h3, [role="heading"], [role="tab"], button, [role="button"]')]
+    .filter(visible).map((element) => (element.getAttribute('aria-label') || element.innerText || '').trim());
+  for (const label of labels) {
+    const match = /^(?:pending(?: posts?)?\s*[:(]?\s*([\d,]+)\)?|(?:you have\s+)?([\d,]+)\s+pending posts?)$/i.exec(label);
+    if (match) return Number((match[1] ?? match[2]).replaceAll(',', ''));
+  }
+  const pendingList = main.querySelector('[role="feed"][aria-label*="pending" i], [role="list"][aria-label*="pending" i]');
+  const sizes = new Set([...pendingList?.querySelectorAll('[aria-setsize]') ?? []]
+    .filter(visible).map((item) => Number(item.getAttribute('aria-setsize'))).filter((size) => size > 0));
+  if (sizes.size === 1) return sizes.values().next().value;
+  const text = main.innerText;
+  if (/^\s*(?:you have no pending posts|you don[’']t have any pending posts|no (?:pending posts(?: to show)?|posts to show))[.!]?\s*$/im.test(text)) return 0;
+  return null;
+}
+
+module.exports = { scanFacebookGroups, collectGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, openBrowserWorkspace, isBrowserOpen };

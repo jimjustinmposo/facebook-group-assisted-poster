@@ -45,6 +45,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .draft-delete { color:#8d302b; background:#fff6f5; border-color:#edd8d5; }
 .draft span { display:block; font-weight:400; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .post-check { display:inline-block; margin-left:10px; color:var(--green); font-size:.85rem; }
+#duplicate-check { display:inline-block; padding:8px 13px; border:1px solid var(--line); border-radius:8px; color:var(--muted); font-weight:650; }
+#duplicate-check[data-result="not-safe"] { color:#8d302b; background:#fff0ed; border-color:#e8bab4; }
+#duplicate-check[data-result="safe"] { color:#165b35; background:#e4f6ea; border-color:#a8d6b4; }
 ol { padding-left:24px; overflow-wrap:anywhere; }
 li { margin:7px 0; }
 #queue-actions { margin:10px 0 14px; }
@@ -118,9 +121,10 @@ li { margin:7px 0; }
           <div class="actions">
             <button class="primary" type="button" id="prepare">Post ads</button>
             <a id="open-group" class="action" target="_blank" rel="noopener noreferrer">Open group</a>
-            <button type="button" id="copy">Copy caption</button>
+            <span id="duplicate-check" role="status" data-result="not-safe">Not safe</span>
             <button type="button" id="posted">Mark as submitted</button>
             <button type="button" id="skip">Skip group</button>
+            <button type="button" id="previous-group" disabled>Previous group</button>
           </div>
         </div>
         <p class="status" id="queue-status" role="status"></p>

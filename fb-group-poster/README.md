@@ -37,7 +37,7 @@ To stop Groupbook, press **Ctrl+C** in the PowerShell window. For later sessions
 3. Select a post in **Saved posts** to make it active. Its check mark and selection are saved. **Post ads** uses that post’s caption and photos for each group until you select another post. Keep the Chrome workspace open so each draft opens in a new tab.
 4. Review the draft and click Post in Facebook. Return to Groupbook and select **Mark as submitted** or **Skip group**. Repeat for the next group.
    You can also review open drafts and click **Auto post** to click Post in each open Facebook group composer in the Chrome workspace. Groupbook marks matching queued ads as submitted. Groups may still require moderator approval.
-5. If the composer varies by group, language or account, use **Open group** and **Copy caption** to finish the draft in Facebook.
+5. Groupbook automatically checks your posts awaiting approval in the current group. **Safe** means Facebook reported zero pending posts. **Not safe** means there are pending posts or Groupbook could not yet confirm zero. If the composer varies by group, use **Open group** to finish the draft in Facebook.
 
 Posts, photos, saved links, the active post selection, and the queue are stored in the local JSON database at data/workspace.json. They survive browser-data clearing and server restarts. To migrate older posts, open the updated app using the same browser profile and address where you saved them. Facebook keeps any group moderation and approval steps.
 

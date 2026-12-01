@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { scanFacebookGroups, prepareFacebookAd, submitOpenAds, openBrowserWorkspace, isBrowserOpen } = require('./browser-scan');
+const { scanFacebookGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, openBrowserWorkspace, isBrowserOpen } = require('./browser-scan');
 
 const ROOT = __dirname;
 const DATA_DIR = process.env.GROUPBOOK_DATA_DIR || path.join(ROOT, 'data');
@@ -17,6 +17,7 @@ const scanProfile = path.join(process.env.LOCALAPPDATA || os.homedir(), 'Groupbo
   createHash('sha256').update(DATA_DIR).digest('hex').slice(0, 16));
 let browserScan = { state: 'idle' };
 let adInProgress = false;
+const pendingChecks = new Map();
 
 function readGroups() {
   try {
@@ -261,6 +262,16 @@ const server = http.createServer(async (request, response) => {
         } finally {
           adInProgress = false;
         }
+      }
+      if (pathname === '/api/workspace/pending-posts' && request.method === 'POST' &&
+          request.headers['content-type']?.split(';')[0] === 'application/json') {
+        const { groupId } = (await parseBody(request)) ?? {};
+        const group = readWorkspace().queue?.groups.find((item) => item.id === groupId && item.status === 'Pending');
+        if (!validGroup(group)) return sendJson(response, 409, { error: 'Select a pending queue group before checking its Facebook posts.' });
+        if (!pendingChecks.has(groupId)) {
+          pendingChecks.set(groupId, checkPendingPosts(group).finally(() => pendingChecks.delete(groupId)));
+        }
+        return sendJson(response, 200, await pendingChecks.get(groupId));
       }
       if (pathname === '/api/workspace/post-ad' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
