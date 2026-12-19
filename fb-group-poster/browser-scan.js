@@ -154,55 +154,102 @@ async function prepareFacebookAd(group, draft, options = {}) {
     throw new Error('The Facebook composer opened, but Groupbook could not find its photo picker. Use Facebook’s photo button to attach your photos.');
   });
   verifyDestination();
+  // In submit mode, capture the input node before the files are set: if Facebook re-renders
+  // the composer afterwards, this handle still reports the files that were handed to it.
+  const inputHandle = options.submit ? await input.elementHandle({ timeout: 5000 }).catch(() => null) : null;
   await input.setInputFiles(files, { timeout: 10000 });
   const prepared = {
     photoCount: files.length,
     captionMatches: renderedCaption.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ') === caption,
   };
   if (!options.submit) return prepared;
-  return await submitPreparedAd(page, composer, input, destination, verifyDestination, prepared, files.length);
+  return await submitPreparedAd(page, composer, input, inputHandle, destination, verifyDestination, prepared, files.length);
 }
 
-async function submitPreparedAd(page, composer, input, destination, verifyDestination, prepared, photoCount) {
+function attemptError(stage, message, details) {
+  const error = new Error(message);
+  error.stage = stage;
+  error.details = details;
+  return error;
+}
+
+// Facebook may keep the picked files on the input, clear the input after reading it,
+// or detach the input after a re-render. Confirm the photos through whichever signal is present.
+async function readAttachmentState(page, inputHandle, input) {
+  const inputFiles = await inputHandle?.evaluate((node) => (node.files ? node.files.length : 0)).catch(() => null) ?? null;
+  const liveFiles = await input.evaluate((node) => (node.files ? node.files.length : 0)).catch(() => null);
+  const previews = await page.evaluate(() => {
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter((node) => node.getClientRects().length);
+    const roots = dialogs.length ? dialogs : [document];
+    let count = 0;
+    for (const root of roots) {
+      for (const image of root.querySelectorAll('img')) {
+        const src = image.getAttribute('src') || '';
+        if (src.startsWith('blob:') || src.startsWith('data:image')) count += 1;
+      }
+      for (const node of root.querySelectorAll('[style*="background-image"]')) {
+        if (/url\(["']?blob:/.test(node.style.backgroundImage || '')) count += 1;
+      }
+    }
+    return count;
+  }).catch(() => null);
+  return { inputFiles, liveFiles, previews, confirmed: Math.max(inputFiles ?? 0, liveFiles ?? 0, previews ?? 0) };
+}
+
+async function submitPreparedAd(page, composer, input, inputHandle, destination, verifyDestination, prepared, photoCount) {
   verifyDestination();
   if (!prepared.captionMatches) {
-    throw new Error('Facebook changed the caption text. Review the open draft before posting it manually.');
+    throw attemptError('caption', 'Facebook changed the caption text. Review the open draft before posting it manually.', prepared);
   }
-  const attached = await input.evaluate((node) => (node.files ? node.files.length : 0)).catch(() => 0);
-  if (attached !== photoCount) {
-    throw new Error('Not all ' + photoCount + ' photo(s) were attached in Facebook. Check the open draft before posting it manually.');
+  const attachmentDeadline = Date.now() + 30000;
+  let attachments = await readAttachmentState(page, inputHandle, input);
+  while (attachments.confirmed < photoCount && Date.now() < attachmentDeadline && !page.isClosed()) {
+    await delay(300);
+    attachments = await readAttachmentState(page, inputHandle, input);
+  }
+  if (attachments.confirmed < photoCount) {
+    throw attemptError('attachments',
+      'Not all ' + photoCount + ' photo(s) were confirmed in Facebook (' + attachments.confirmed +
+      ' detected). Check the open draft before posting it manually.', attachments);
   }
   const post = composer.getByRole('button', { name: 'Post', exact: true });
-  const deadline = Date.now() + 30000;
-  let ready = false;
-  while (Date.now() < deadline && !page.isClosed()) {
-    const count = await post.count().catch(() => 0);
-    if (count === 1) {
-      const enabled = await post.isEnabled({ timeout: 2000 }).catch(() => false);
-      if (enabled) { ready = true; break; }
+  const readyDeadline = Date.now() + 30000;
+  let count = 0;
+  let target = null;
+  while (Date.now() < readyDeadline && !page.isClosed()) {
+    count = await post.count().catch(() => 0);
+    for (let index = 0; index < count && !target; index += 1) {
+      const candidate = post.nth(index);
+      const visible = await candidate.isVisible().catch(() => false);
+      if (visible && await candidate.isEnabled({ timeout: 2000 }).catch(() => false)) target = candidate;
     }
+    if (target) break;
     await delay(250);
   }
-  if (!ready) {
-    throw new Error('Facebook did not make the Post button ready. Check the open tab before trying again.');
+  if (!target) {
+    throw attemptError('post-button',
+      'Facebook did not make the Post button ready (' + count + ' matching button(s) found). Check the open tab before trying again.',
+      { postButtonCount: count });
   }
   verifyDestination();
   let clicked = false;
   try {
-    await post.click({ timeout: 5000 });
+    await target.click({ timeout: 5000 });
     clicked = true;
     const composerHandle = await composer.elementHandle({ timeout: 2000 });
-    await composerHandle.waitForElementState('hidden', { timeout: 15000 });
+    await composerHandle.waitForElementState('hidden', { timeout: 30000 });
     verifyDestination();
   } catch (error) {
     if (clicked) {
-      const unconfirmed = new Error('Facebook may not have accepted the post. Check the open tab before retrying; the queue was not updated.');
+      const unconfirmed = attemptError('confirm',
+        'Facebook may not have accepted the post. Check the open tab before retrying; the queue was not updated.',
+        { cause: error.message });
       unconfirmed.unconfirmed = true;
       throw unconfirmed;
     }
-    throw error;
+    throw attemptError('post-click', error.message, { cause: error.message });
   }
-  return { ...prepared, photoCount, submitted: true };
+  return { ...prepared, photoCount, submitted: true, attachments };
 }
 
 async function submitOpenAds(queue, recordSubmission) {

@@ -111,6 +111,14 @@ function writeWorkspace(workspace) {
   fs.renameSync(temporary, WORKSPACE_FILE);
 }
 
+const ATTEMPT_FILE = path.join(DATA_DIR, 'last-post-attempt.json');
+function writeAttempt(record) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(ATTEMPT_FILE, JSON.stringify({ at: new Date().toISOString(), ...record }, null, 2));
+  } catch { /* diagnostics only */ }
+}
+
 function startBrowserScan(manualGroups) {
   if (browserScan.state === 'running') return;
   const job = { state: 'running', message: 'Opening Facebook in Chrome…' };
@@ -277,7 +285,9 @@ const server = http.createServer(async (request, response) => {
             !validGroup(group) || !validDraft(draft) || !draft.description.trim() || !photos.length) {
           return sendJson(response, 409, { error: 'The queue or selected post changed. Reload Groupbook before posting again.' });
         }
+        const attempt = { groupId: group.id, groupName: group.name, draftId: draft.id, photoCount: photos.length };
         adInProgress = true;
+        writeAttempt({ ...attempt, outcome: 'running', stage: 'prepare' });
         try {
           const result = await prepareFacebookAd(group, draft, { submit: true });
           if (!result.submitted) throw new Error('Facebook did not confirm the post. Check the open tab before retrying.');
@@ -287,14 +297,17 @@ const server = http.createServer(async (request, response) => {
             item.status = 'Submitted';
             writeWorkspace(updated);
           }
+          writeAttempt({ ...attempt, outcome: 'submitted', stage: 'confirmed', captionMatches: result.captionMatches, attachments: result.attachments });
           return sendJson(response, 200, { ...result, queue: readWorkspace().queue });
         } catch (error) {
+          writeAttempt({ ...attempt, outcome: error.unconfirmed ? 'unconfirmed' : 'failed',
+            stage: error.stage || 'unknown', message: error.message, details: error.details ?? null });
           if (error.unconfirmed) {
-            return sendJson(response, 502, { error: error.message, unconfirmed: true, queue: readWorkspace().queue });
+            return sendJson(response, 502, { error: error.message, stage: error.stage, unconfirmed: true, queue: readWorkspace().queue });
           }
           return sendJson(response, 502, { error: /^(page|locator|browserContext)\./.test(error.message)
             ? 'Groupbook could not finish posting to Facebook. Check the Facebook tab before retrying.'
-            : error.message });
+            : error.message, stage: error.stage });
         } finally {
           adInProgress = false;
         }

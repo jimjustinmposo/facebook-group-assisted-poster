@@ -16,12 +16,14 @@ const behavior = {
   postClickHangs: false,
   postReadyUntil: 0,
   pageClosed: false,
+  inputCleared: false,
+  previews: false,
 };
-const counters = { launches: 0, newPages: 0, triggerClicks: 0, postClicks: 0, openedUrl: '', caption: '', attachments: null, attachedCount: 0 };
+const counters = { launches: 0, newPages: 0, triggerClicks: 0, postClicks: 0, openedUrl: '', caption: '', attachments: null, attachedCount: 0, photoCount: 0 };
 
 function resetBehavior() {
-  Object.assign(behavior, { captionMismatch: false, postNeverReady: false, postClickHangs: false, postReadyUntil: 0, pageClosed: false });
-  Object.assign(counters, { triggerClicks: 0, postClicks: 0, caption: '', attachments: null, attachedCount: 0 });
+  Object.assign(behavior, { captionMismatch: false, postNeverReady: false, postClickHangs: false, postReadyUntil: 0, pageClosed: false, inputCleared: false, previews: false });
+  Object.assign(counters, { triggerClicks: 0, postClicks: 0, caption: '', attachments: null, attachedCount: 0, photoCount: 0 });
 }
 
 function makeLocator() {
@@ -36,11 +38,16 @@ function makeLocator() {
     async textContent() { return ''; },
     async innerText() { return behavior.captionMismatch ? 'A different caption' : counters.caption; },
     async isVisible() { return true; },
-    async setInputFiles(files) { counters.attachments = files; counters.attachedCount = files.length; },
+    async setInputFiles(files) {
+      counters.attachments = files;
+      counters.photoCount = files.length;
+      counters.attachedCount = behavior.inputCleared ? 0 : files.length;
+    },
     async evaluate() { return counters.attachedCount; },
     locator() { return makeLocator(); },
     async elementHandle() {
       return {
+        async evaluate() { return behavior.inputCleared ? 0 : counters.attachedCount; },
         async waitForElementState() {
           if (behavior.postClickHangs) throw new Error('Timed out waiting for the composer to hide.');
         },
@@ -52,7 +59,10 @@ function makeLocator() {
 
 function makePostButton() {
   return {
+    first() { return this; },
+    nth() { return this; },
     async count() { return 1; },
+    async isVisible() { return true; },
     async isEnabled() {
       if (behavior.postNeverReady) return false;
       if (behavior.postReadyUntil && Date.now() < behavior.postReadyUntil) return false;
@@ -90,6 +100,7 @@ function makePage() {
     url: () => counters.openedUrl,
     isClosed: () => behavior.pageClosed,
     keyboard: { async insertText(text) { counters.caption = text; } },
+    async evaluate() { return behavior.previews ? counters.photoCount : 0; },
     locator() { return makeLocator(); },
     getByRole(role) {
       if (role === 'button') {
@@ -136,10 +147,12 @@ test('automatic R shortcut posting endpoint', async (suite) => {
   };
   const autoPostNext = (draftId, groupId) =>
     fetch(`${base}/api/workspace/auto-post-next`, options({ draftId, groupId }));
+  const readAttempt = () => JSON.parse(fs.readFileSync(path.join(dataDirectory, 'last-post-attempt.json'), 'utf8'));
 
   const photo = { data: 'data:image/png;base64,AAAA', name: 'front.png' };
   const draft = { id: 'r-draft', description: 'R shortcut listing', price: '9.50', currency: 'AED', images: [photo, { ...photo, name: 'back.png' }] };
-  const groups = ['group-one', 'group-two', 'group-three', 'group-four'].map((id) => ({ id, name: id.replace('-', ' ') }));
+  const groups = ['group-one', 'group-two', 'group-three', 'group-four', 'group-five', 'group-six']
+    .map((id) => ({ id, name: id.replace('-', ' ') }));
 
   await save('draft', draft);
   await save('groups', groups);
@@ -181,8 +194,13 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(second.status, 200);
     const afterSecond = await readWorkspace();
     const remaining = afterSecond.queue.groups.filter((group) => group.status === 'Pending');
-    assert.equal(remaining.length, 2, 'each keypress posts exactly one group');
+    assert.equal(remaining.length, groups.length - 2, 'each keypress posts exactly one group');
     assert.equal(counters.postClicks, 2);
+    const attempt = readAttempt();
+    assert.equal(attempt.outcome, 'submitted');
+    assert.equal(attempt.stage, 'confirmed');
+    assert.equal(attempt.groupId, nextPending.id);
+    assert.equal(attempt.attachments.confirmed, 2);
   });
 
   await suite.test('rejects a concurrent posting request while one is running', async () => {
@@ -210,6 +228,9 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(counters.postClicks, 0, 'Post is never clicked');
     const workspace = await readWorkspace();
     assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+    const attempt = readAttempt();
+    assert.equal(attempt.outcome, 'failed');
+    assert.equal(attempt.stage, 'caption');
   });
 
   await suite.test('aborts without clicking when the Post button never becomes ready', async () => {
@@ -237,6 +258,42 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(counters.postClicks, 1, 'exactly one click, no automatic retry');
     const workspace = await readWorkspace();
     assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+    const attempt = readAttempt();
+    assert.equal(attempt.outcome, 'unconfirmed');
+    assert.equal(attempt.stage, 'confirm');
+  });
+
+  await suite.test('still posts when Facebook clears the file input but shows photo previews', async () => {
+    resetBehavior();
+    behavior.inputCleared = true;
+    behavior.previews = true;
+    const target = await pendingGroup();
+    const response = await autoPostNext(draft.id, target.id);
+    assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+    const result = await response.json();
+    assert.equal(result.submitted, true);
+    assert.equal(counters.postClicks, 1);
+    assert.equal(result.attachments.confirmed, 2, 'previews confirm the attachments');
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Submitted');
+    assert.equal(readAttempt().outcome, 'submitted');
+  });
+
+  await suite.test('aborts without clicking when no attachment signal can be confirmed', async () => {
+    resetBehavior();
+    behavior.inputCleared = true;
+    behavior.pageClosed = true;
+    const target = await pendingGroup();
+    const response = await autoPostNext(draft.id, target.id);
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /photo\(s\) were confirmed/i);
+    assert.equal(counters.postClicks, 0, 'Post is never clicked');
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+    const attempt = readAttempt();
+    assert.equal(attempt.outcome, 'failed');
+    assert.equal(attempt.stage, 'attachments');
+    assert.equal(attempt.details.confirmed, 0);
   });
 
   await suite.test('refuses to submit an empty advertisement', async () => {
