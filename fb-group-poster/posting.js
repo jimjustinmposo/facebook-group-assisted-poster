@@ -10,7 +10,6 @@ const SHORTCUT_KEYS = {
   posted:   '2',
   skip:     '3',
   previous: '4',
-  auto-post: 'r',
 };
 const shortcuts = Object.fromEntries(
   Object.entries(SHORTCUT_KEYS).map(([action, key]) => [key, action])
