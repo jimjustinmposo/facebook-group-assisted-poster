@@ -326,6 +326,47 @@ async function checkPendingPosts(group) {
   }
 }
 
+async function unfollowGroup(group) {
+  const context = await currentBrowser();
+  const page = await context.newPage();
+  const destination = new URL('https://www.facebook.com/groups/' + group.id + '/');
+  await page.bringToFront();
+  await page.goto(destination.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+  function verifyDestination() {
+    const current = new URL(page.url());
+    if (current.origin !== destination.origin ||
+        current.pathname.replace(/\/$/, '').toLowerCase() !== destination.pathname.slice(0, -1).toLowerCase()) {
+      throw attemptError('unfollow', 'Facebook opened a different page. Sign in if prompted, then try Remove & unfollow again.');
+    }
+  }
+
+  verifyDestination();
+  const joined = page.getByRole('button', { name: /^joined/i }).first();
+  await joined.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {
+    throw attemptError('unfollow', 'Groupbook could not find the Joined button on that group page.');
+  });
+  verifyDestination();
+  await joined.click({ timeout: 5000 }).catch(() => {
+    throw attemptError('unfollow', 'Groupbook could not open the membership menu on that group page.');
+  });
+  const menu = page.locator('[role="menu"]');
+  let unfollow = menu.getByText('Unfollow', { exact: true }).first();
+  if (!await unfollow.count().catch(() => 0)) {
+    const direct = page.getByText('Unfollow', { exact: true }).first();
+    if (await direct.count().catch(() => 0)) unfollow = direct;
+  }
+  await unfollow.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {
+    throw attemptError('unfollow', 'Facebook did not offer an Unfollow option for that group.');
+  });
+  verifyDestination();
+  await unfollow.click({ timeout: 5000 }).catch(() => {
+    throw attemptError('unfollow', 'Groupbook could not click Unfollow on that group page.');
+  });
+  await unfollow.waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {});
+  return { unfollowed: true };
+}
+
 function readPendingPostCount() {
   const main = document.querySelector('main, [role="main"]');
   if (!main) return null;
@@ -345,4 +386,4 @@ function readPendingPostCount() {
   return null;
 }
 
-module.exports = { scanFacebookGroups, collectGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, openBrowserWorkspace, isBrowserOpen };
+module.exports = { scanFacebookGroups, collectGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, unfollowGroup, openBrowserWorkspace, isBrowserOpen };

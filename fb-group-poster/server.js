@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { scanFacebookGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, openBrowserWorkspace, isBrowserOpen } = require('./browser-scan');
+const { scanFacebookGroups, prepareFacebookAd, submitOpenAds, checkPendingPosts, unfollowGroup, openBrowserWorkspace, isBrowserOpen } = require('./browser-scan');
 
 const ROOT = __dirname;
 const DATA_DIR = process.env.GROUPBOOK_DATA_DIR || path.join(ROOT, 'data');
@@ -308,6 +308,39 @@ const server = http.createServer(async (request, response) => {
           return sendJson(response, 502, { error: /^(page|locator|browserContext)\./.test(error.message)
             ? 'Groupbook could not finish posting to Facebook. Check the Facebook tab before retrying.'
             : error.message, stage: error.stage });
+        } finally {
+          adInProgress = false;
+        }
+      }
+      if (pathname === '/api/workspace/remove-group' && request.method === 'POST' &&
+          request.headers['content-type']?.split(';')[0] === 'application/json') {
+        const { groupId } = (await parseBody(request)) ?? {};
+        if (adInProgress) return sendJson(response, 409, { error: 'A Facebook action is already running.' });
+        if (!isBrowserOpen()) return sendJson(response, 409, { error: 'Open the Chrome workspace first, then use Remove & unfollow.' });
+        const workspace = readWorkspace();
+        const group = workspace.queue?.groups.find((item) => item.status === 'Pending');
+        if (!group || group.id !== groupId || !validGroup(group)) {
+          return sendJson(response, 409, { error: 'The queue changed. Reload Groupbook before removing a group.' });
+        }
+        adInProgress = true;
+        try {
+          let unfollowed = false;
+          let warning = null;
+          try {
+            await unfollowGroup(group);
+            unfollowed = true;
+          } catch (error) {
+            warning = error.message;
+          }
+          const updated = readWorkspace();
+          updated.queue.groups = updated.queue.groups.filter((item) => item.id !== group.id);
+          if (!updated.queue.groups.length) updated.queue = null;
+          updated.groups = (updated.groups ?? []).filter((item) => item.id.toLowerCase() !== group.id.toLowerCase());
+          writeWorkspace(updated);
+          return sendJson(response, 200, {
+            queue: updated.queue, groups: updated.groups, unfollowed, warning,
+            removed: { id: group.id, name: group.name },
+          });
         } finally {
           adInProgress = false;
         }

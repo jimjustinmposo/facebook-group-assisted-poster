@@ -18,12 +18,25 @@ const behavior = {
   pageClosed: false,
   inputCleared: false,
   previews: false,
+  unfollowFails: false,
 };
-const counters = { launches: 0, newPages: 0, triggerClicks: 0, postClicks: 0, openedUrl: '', caption: '', attachments: null, attachedCount: 0, photoCount: 0 };
+const counters = { launches: 0, newPages: 0, triggerClicks: 0, postClicks: 0, unfollowClicks: 0, openedUrl: '', caption: '', attachments: null, attachedCount: 0, photoCount: 0 };
 
 function resetBehavior() {
-  Object.assign(behavior, { captionMismatch: false, postNeverReady: false, postClickHangs: false, postReadyUntil: 0, pageClosed: false, inputCleared: false, previews: false });
-  Object.assign(counters, { triggerClicks: 0, postClicks: 0, caption: '', attachments: null, attachedCount: 0, photoCount: 0 });
+  Object.assign(behavior, { captionMismatch: false, postNeverReady: false, postClickHangs: false, postReadyUntil: 0, pageClosed: false, inputCleared: false, previews: false, unfollowFails: false });
+  Object.assign(counters, { triggerClicks: 0, postClicks: 0, unfollowClicks: 0, caption: '', attachments: null, attachedCount: 0, photoCount: 0 });
+}
+
+// The Unfollow entry of Facebook's membership menu.
+function makeUnfollowItem() {
+  return {
+    first() { return this; },
+    async count() { return behavior.unfollowFails ? 0 : 1; },
+    async waitFor() {
+      if (behavior.unfollowFails) throw new Error('Timed out waiting for the Unfollow option.');
+    },
+    async click() { counters.unfollowClicks += 1; },
+  };
 }
 
 function makeLocator() {
@@ -38,6 +51,8 @@ function makeLocator() {
     async textContent() { return ''; },
     async innerText() { return behavior.captionMismatch ? 'A different caption' : counters.caption; },
     async isVisible() { return true; },
+    getByText() { return makeUnfollowItem(); },
+    async click() { counters.unfollowClicks += 1; },
     async setInputFiles(files) {
       counters.attachments = files;
       counters.photoCount = files.length;
@@ -102,6 +117,7 @@ function makePage() {
     keyboard: { async insertText(text) { counters.caption = text; } },
     async evaluate() { return behavior.previews ? counters.photoCount : 0; },
     locator() { return makeLocator(); },
+    getByText() { return makeUnfollowItem(); },
     getByRole(role) {
       if (role === 'button') {
         return { first() { return this; }, async waitFor() {}, async click() { counters.triggerClicks += 1; } };
@@ -163,6 +179,13 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(response.status, 409);
     assert.match((await response.json()).error, /chrome workspace/i);
     assert.equal(counters.newPages, 0);
+  });
+
+  await suite.test('rejects removing a group before the Chrome workspace is open', async () => {
+    const response = await fetch(`${base}/api/workspace/remove-group`, options({ groupId: groups[0].id }));
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /chrome workspace/i);
+    assert.equal(counters.newPages, 0, 'no Facebook tab is opened');
   });
 
   await suite.test('opens the Chrome workspace once', async () => {
@@ -317,6 +340,46 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     const wrongDraft = await autoPostNext('missing-draft', target.id);
     assert.equal(wrongDraft.status, 409);
     assert.equal(counters.postClicks, 0);
+  });
+
+  await suite.test('rejects removing a group that is not the pending one', async () => {
+    resetBehavior();
+    const response = await fetch(`${base}/api/workspace/remove-group`, options({ groupId: 'not-a-queued-group' }));
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /queue changed/i);
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.length, groups.length, 'the queue is untouched');
+  });
+
+  await suite.test('Remove and unfollow drops the group from the queue and the saved links', async () => {
+    resetBehavior();
+    const target = await pendingGroup();
+    const response = await fetch(`${base}/api/workspace/remove-group`, options({ groupId: target.id }));
+    assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+    const result = await response.json();
+    assert.equal(result.unfollowed, true);
+    assert.equal(result.warning, null);
+    assert.equal(result.removed.id, target.id);
+    assert.ok(counters.unfollowClicks >= 1, 'Unfollow was clicked in Facebook');
+    const workspace = await readWorkspace();
+    assert.ok(!workspace.queue.groups.some((group) => group.id === target.id), 'group left the queue');
+    assert.ok(!workspace.groups.some((group) => group.id.toLowerCase() === target.id.toLowerCase()), 'group left the saved links');
+    const next = await pendingGroup(workspace);
+    assert.ok(next && next.id !== target.id, 'the next pending group took over');
+  });
+
+  await suite.test('still removes the group when Facebook does not offer Unfollow', async () => {
+    resetBehavior();
+    behavior.unfollowFails = true;
+    const target = await pendingGroup();
+    const response = await fetch(`${base}/api/workspace/remove-group`, options({ groupId: target.id }));
+    assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+    const result = await response.json();
+    assert.equal(result.unfollowed, false);
+    assert.match(result.warning, /unfollow/i);
+    const workspace = await readWorkspace();
+    assert.ok(!workspace.queue.groups.some((group) => group.id === target.id), 'group left the queue anyway');
+    assert.ok(!workspace.groups.some((group) => group.id.toLowerCase() === target.id.toLowerCase()), 'group left the saved links anyway');
   });
 });
 

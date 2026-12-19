@@ -360,12 +360,13 @@ function renderQueue() {
   $('queue-empty').hidden = Boolean(queue);
   list.hidden = !queue;
   actions.hidden = !group && !previous;
-  for (const id of ['prepare', 'open-group', 'duplicate-check', 'posted', 'skip']) $(id).hidden = !group;
+  for (const id of ['prepare', 'open-group', 'duplicate-check', 'posted', 'skip', 'remove-group']) $(id).hidden = !group;
   $('build-queue').disabled = !state.selected || busy || !state.ready;
   $('scan-groups').disabled = $('save-links').disabled = $('links').readOnly = busy || !state.ready;
   $('refresh-groups').disabled = busy || !state.ready || !queue?.groups.length;
   $('auto-post').disabled = busy || !state.ready;
   $('previous-group').disabled = busy || !state.ready || !previous;
+  $('remove-group').disabled = busy || !state.ready || !group;
   $('import-groups').disabled = busy || !state.ready;
   $('open-workspace').disabled = busy || !state.ready;
   for (const id of ['prepare', 'posted', 'skip']) $(id).disabled = busy;
@@ -563,6 +564,20 @@ $('previous-group').addEventListener('click', () => runQueueTask(async () => {
   next.groups.find((group) => group.id === previous.id).status = 'Pending';
   await saveQueue(next);
   $('queue-status').textContent = previous.name + ' is back to Pending.';
+}));
+$('remove-group').addEventListener('click', () => runQueueTask(async () => {
+  const group = activeGroup();
+  if (!group) return;
+  $('queue-status').textContent = 'Removing ' + group.name + ' and unfollowing it on Facebook…';
+  const result = await workspaceRequest('remove-group', { groupId: group.id });
+  state.queue = result.queue;
+  showGroupLinks(result.groups);
+  duplicateResult = undefined;
+  renderQueue();
+  const next = activeGroup();
+  $('queue-status').textContent = result.warning
+    ? group.name + ' was removed from Groupbook, but the unfollow was not confirmed: ' + result.warning
+    : group.name + ' was removed and unfollowed.' + (next ? ' Next pending group: ' + next.name + '.' : ' Queue complete.');
 }));
 
 async function migrateBrowserStorage() {
