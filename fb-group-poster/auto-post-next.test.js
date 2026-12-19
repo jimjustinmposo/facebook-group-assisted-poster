@@ -1,0 +1,268 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const dataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'groupbook-auto-post-next-'));
+process.env.GROUPBOOK_DATA_DIR = dataDirectory;
+
+// Mock the Chrome workspace before the server loads browser-scan.
+const { chromium } = require('playwright-core');
+
+const behavior = {
+  captionMismatch: false,
+  postNeverReady: false,
+  postClickHangs: false,
+  postReadyUntil: 0,
+  pageClosed: false,
+};
+const counters = { launches: 0, newPages: 0, triggerClicks: 0, postClicks: 0, openedUrl: '', caption: '', attachments: null, attachedCount: 0 };
+
+function resetBehavior() {
+  Object.assign(behavior, { captionMismatch: false, postNeverReady: false, postClickHangs: false, postReadyUntil: 0, pageClosed: false });
+  Object.assign(counters, { triggerClicks: 0, postClicks: 0, caption: '', attachments: null, attachedCount: 0 });
+}
+
+function makeLocator() {
+  return {
+    and() { return this; },
+    first() { return this; },
+    last() { return this; },
+    filter() { return this; },
+    async waitFor() {},
+    async focus() {},
+    async count() { return 1; },
+    async textContent() { return ''; },
+    async innerText() { return behavior.captionMismatch ? 'A different caption' : counters.caption; },
+    async isVisible() { return true; },
+    async setInputFiles(files) { counters.attachments = files; counters.attachedCount = files.length; },
+    async evaluate() { return counters.attachedCount; },
+    locator() { return makeLocator(); },
+    async elementHandle() {
+      return {
+        async waitForElementState() {
+          if (behavior.postClickHangs) throw new Error('Timed out waiting for the composer to hide.');
+        },
+      };
+    },
+    getByRole() { return makePostButton(); },
+  };
+}
+
+function makePostButton() {
+  return {
+    async count() { return 1; },
+    async isEnabled() {
+      if (behavior.postNeverReady) return false;
+      if (behavior.postReadyUntil && Date.now() < behavior.postReadyUntil) return false;
+      return true;
+    },
+    async click() { counters.postClicks += 1; },
+  };
+}
+
+function makeDialog() {
+  return {
+    filter() { return this; },
+    first() { return this; },
+    last() { return this; },
+    locator() { return makeLocator(); },
+    getByRole(role, options) {
+      if (role === 'button' && options?.name === 'Post') return makePostButton();
+      return makeLocator();
+    },
+    async elementHandle() {
+      return {
+        async waitForElementState() {
+          if (behavior.postClickHangs) throw new Error('Timed out waiting for the composer to hide.');
+        },
+      };
+    },
+  };
+}
+
+function makePage() {
+  counters.newPages += 1;
+  return {
+    async bringToFront() {},
+    async goto(url) { counters.openedUrl = url; },
+    url: () => counters.openedUrl,
+    isClosed: () => behavior.pageClosed,
+    keyboard: { async insertText(text) { counters.caption = text; } },
+    locator() { return makeLocator(); },
+    getByRole(role) {
+      if (role === 'button') {
+        return { first() { return this; }, async waitFor() {}, async click() { counters.triggerClicks += 1; } };
+      }
+      if (role === 'dialog') return makeDialog();
+      throw new Error('Unexpected role in mock: ' + role);
+    },
+  };
+}
+
+chromium.launchPersistentContext = async () => {
+  counters.launches += 1;
+  return {
+    once() {},
+    pages: () => [],
+    async newPage() { return makePage(); },
+  };
+};
+
+const { server } = require('./server');
+
+test('automatic R shortcut posting endpoint', async (suite) => {
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  suite.after(() => {
+    server.close();
+    fs.rmSync(dataDirectory, { recursive: true, force: true });
+  });
+
+  const options = (value) => ({
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+  });
+  const save = async (operation, value) => {
+    const response = await fetch(`${base}/api/workspace/${operation}`, options(value));
+    assert.equal(response.status, 200, operation);
+    return response.json();
+  };
+  const readWorkspace = async () => (await fetch(`${base}/api/workspace`)).json();
+  const pendingGroup = async (workspace = null) => {
+    const current = workspace ?? await readWorkspace();
+    return current.queue.groups.find((group) => group.status === 'Pending');
+  };
+  const autoPostNext = (draftId, groupId) =>
+    fetch(`${base}/api/workspace/auto-post-next`, options({ draftId, groupId }));
+
+  const photo = { data: 'data:image/png;base64,AAAA', name: 'front.png' };
+  const draft = { id: 'r-draft', description: 'R shortcut listing', price: '9.50', currency: 'AED', images: [photo, { ...photo, name: 'back.png' }] };
+  const groups = ['group-one', 'group-two', 'group-three', 'group-four'].map((id) => ({ id, name: id.replace('-', ' ') }));
+
+  await save('draft', draft);
+  await save('groups', groups);
+  await save('queue', { draft, groups: groups.map((group) => ({ ...group, status: 'Pending' })) });
+
+  await suite.test('rejects posting before the Chrome workspace is open', async () => {
+    const response = await autoPostNext(draft.id, groups[0].id);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /chrome workspace/i);
+    assert.equal(counters.newPages, 0);
+  });
+
+  await suite.test('opens the Chrome workspace once', async () => {
+    const response = await fetch(`${base}/api/workspace/browser-session`, options({}));
+    assert.equal(response.status, 200);
+    assert.equal(counters.launches, 1);
+  });
+
+  await suite.test('submits one pending group per keypress and confirms it', async () => {
+    resetBehavior();
+    const before = await readWorkspace();
+    const first = await pendingGroup(before);
+    const response = await autoPostNext(draft.id, first.id);
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.submitted, true);
+    assert.equal(result.photoCount, 2);
+    assert.equal(counters.postClicks, 1);
+    assert.equal(counters.triggerClicks, 1);
+    assert.equal(counters.openedUrl, 'https://www.facebook.com/groups/' + first.id + '/');
+    assert.equal(counters.caption, draft.description + '\n\nPrice: AED 9.50');
+    assert.equal(counters.attachments.length, 2);
+    assert.equal(result.queue.groups.find((group) => group.id === first.id).status, 'Submitted');
+    const afterFirst = await readWorkspace();
+    const nextPending = await pendingGroup(afterFirst);
+    assert.ok(nextPending && nextPending.id !== first.id, 'only the triggered group is posted');
+
+    const second = await autoPostNext(draft.id, nextPending.id);
+    assert.equal(second.status, 200);
+    const afterSecond = await readWorkspace();
+    const remaining = afterSecond.queue.groups.filter((group) => group.status === 'Pending');
+    assert.equal(remaining.length, 2, 'each keypress posts exactly one group');
+    assert.equal(counters.postClicks, 2);
+  });
+
+  await suite.test('rejects a concurrent posting request while one is running', async () => {
+    resetBehavior();
+    const current = await readWorkspace();
+    const target = await pendingGroup(current);
+    behavior.postReadyUntil = Date.now() + 700;
+    const running = autoPostNext(draft.id, target.id);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const concurrent = await autoPostNext(draft.id, target.id);
+    assert.equal(concurrent.status, 409);
+    assert.match((await concurrent.json()).error, /already running/i);
+    const finished = await running;
+    assert.equal(finished.status, 200);
+    assert.equal(counters.postClicks, 1);
+  });
+
+  await suite.test('aborts before clicking Post when the caption does not match', async () => {
+    resetBehavior();
+    behavior.captionMismatch = true;
+    const target = await pendingGroup();
+    const response = await autoPostNext(draft.id, target.id);
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /caption/i);
+    assert.equal(counters.postClicks, 0, 'Post is never clicked');
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+  });
+
+  await suite.test('aborts without clicking when the Post button never becomes ready', async () => {
+    resetBehavior();
+    behavior.postNeverReady = true;
+    behavior.pageClosed = true;
+    const target = await pendingGroup();
+    const response = await autoPostNext(draft.id, target.id);
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /post button ready/i);
+    assert.equal(counters.postClicks, 0, 'Post is never clicked');
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+  });
+
+  await suite.test('reports an unconfirmed submission without updating the queue', async () => {
+    resetBehavior();
+    behavior.postClickHangs = true;
+    const target = await pendingGroup();
+    const response = await autoPostNext(draft.id, target.id);
+    assert.equal(response.status, 502);
+    const result = await response.json();
+    assert.equal(result.unconfirmed, true);
+    assert.match(result.error, /check the open tab/i);
+    assert.equal(counters.postClicks, 1, 'exactly one click, no automatic retry');
+    const workspace = await readWorkspace();
+    assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+  });
+
+  await suite.test('refuses to submit an empty advertisement', async () => {
+    resetBehavior();
+    const blank = { id: 'blank-draft', description: '   ', price: '5.00', currency: 'AED', images: [photo] };
+    await save('draft', blank);
+    const target = await pendingGroup();
+    const pagesBefore = counters.newPages;
+    const response = await autoPostNext(blank.id, target.id);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /changed/i);
+    assert.equal(counters.newPages, pagesBefore, 'no Facebook tab is opened');
+    assert.equal(counters.postClicks, 0);
+  });
+
+  await suite.test('rejects stale draft or group identifiers', async () => {
+    resetBehavior();
+    const target = await pendingGroup();
+    const wrongGroup = await autoPostNext(blankDraftId(), 'not-a-queued-group');
+    assert.equal(wrongGroup.status, 409);
+    const wrongDraft = await autoPostNext('missing-draft', target.id);
+    assert.equal(wrongDraft.status, 409);
+    assert.equal(counters.postClicks, 0);
+  });
+});
+
+function blankDraftId() {
+  return 'blank-draft';
+}

@@ -98,7 +98,7 @@ async function scanFacebookGroups(progress) {
   return collectGroups(page, progress);
 }
 
-async function prepareFacebookAd(group, draft) {
+async function prepareFacebookAd(group, draft, options = {}) {
   const context = await currentBrowser();
   const caption = draft.description + '\n\nPrice: ' + draft.currency + ' ' + draft.price;
   const photos = draft.images ?? [draft.image];
@@ -155,10 +155,54 @@ async function prepareFacebookAd(group, draft) {
   });
   verifyDestination();
   await input.setInputFiles(files, { timeout: 10000 });
-  return {
+  const prepared = {
     photoCount: files.length,
     captionMatches: renderedCaption.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ') === caption,
   };
+  if (!options.submit) return prepared;
+  return await submitPreparedAd(page, composer, input, destination, verifyDestination, prepared, files.length);
+}
+
+async function submitPreparedAd(page, composer, input, destination, verifyDestination, prepared, photoCount) {
+  verifyDestination();
+  if (!prepared.captionMatches) {
+    throw new Error('Facebook changed the caption text. Review the open draft before posting it manually.');
+  }
+  const attached = await input.evaluate((node) => (node.files ? node.files.length : 0)).catch(() => 0);
+  if (attached !== photoCount) {
+    throw new Error('Not all ' + photoCount + ' photo(s) were attached in Facebook. Check the open draft before posting it manually.');
+  }
+  const post = composer.getByRole('button', { name: 'Post', exact: true });
+  const deadline = Date.now() + 30000;
+  let ready = false;
+  while (Date.now() < deadline && !page.isClosed()) {
+    const count = await post.count().catch(() => 0);
+    if (count === 1) {
+      const enabled = await post.isEnabled({ timeout: 2000 }).catch(() => false);
+      if (enabled) { ready = true; break; }
+    }
+    await delay(250);
+  }
+  if (!ready) {
+    throw new Error('Facebook did not make the Post button ready. Check the open tab before trying again.');
+  }
+  verifyDestination();
+  let clicked = false;
+  try {
+    await post.click({ timeout: 5000 });
+    clicked = true;
+    const composerHandle = await composer.elementHandle({ timeout: 2000 });
+    await composerHandle.waitForElementState('hidden', { timeout: 15000 });
+    verifyDestination();
+  } catch (error) {
+    if (clicked) {
+      const unconfirmed = new Error('Facebook may not have accepted the post. Check the open tab before retrying; the queue was not updated.');
+      unconfirmed.unconfirmed = true;
+      throw unconfirmed;
+    }
+    throw error;
+  }
+  return { ...prepared, photoCount, submitted: true };
 }
 
 async function submitOpenAds(queue, recordSubmission) {

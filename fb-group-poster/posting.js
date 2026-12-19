@@ -10,23 +10,38 @@ const SHORTCUT_KEYS = {
   posted:   '2',
   skip:     '3',
   previous: '4',
+  autoNext: 'r',
 };
+const BUTTON_ACTIONS = { prepare: 'prepare', posted: 'posted', skip: 'skip', 'previous-group': 'previous' };
 const shortcuts = Object.fromEntries(
   Object.entries(SHORTCUT_KEYS).map(([action, key]) => [key, action])
 );
-let shortcutsSettings = JSON.parse(localStorage.getItem('groupbook-shortcuts') || JSON.stringify(SHORTCUT_KEYS));
+let shortcutsSettings = (() => {
+  const defaults = { ...SHORTCUT_KEYS };
+  try {
+    const saved = JSON.parse(localStorage.getItem('groupbook-shortcuts') || '{}');
+    if (saved && typeof saved === 'object') {
+      for (const action of Object.keys(defaults)) {
+        if (typeof saved[action] === 'string' && saved[action]) defaults[action] = saved[action];
+      }
+    }
+  } catch { /* keep defaults for malformed saved settings */ }
+  return defaults;
+})();
 function saveShortcutsSettings() {
   localStorage.setItem('groupbook-shortcuts', JSON.stringify(shortcutsSettings));
 }
 function resolveShortcut(key) {
+  const needle = String(key).toLowerCase();
   for (const [action, k] of Object.entries(shortcutsSettings)) {
-    if (k === key) return action;
+    if (String(k).toLowerCase() === needle) return action;
   }
   return null;
 }
 function isInputInFocus() {
   const el = document.activeElement;
   if (!el) return false;
+  if (el.isContentEditable) return true;
   const tag = el.tagName.toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
   return false;
@@ -36,6 +51,7 @@ function triggerShortcut(action) {
   if (isInputInFocus()) return;
   // guard: ignore if busy
   if (state.busy) return;
+  if (action === 'autoNext') { autoPostNext(); return; }
   const buttonIds = { prepare: 'prepare', posted: 'posted', skip: 'skip', previous: 'previous-group' };
   const btn = $(buttonIds[action]);
   if (!btn || btn.disabled || btn.hidden) return;
@@ -56,19 +72,19 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('change', (e) => {
   if (e.target && e.target.matches('[data-shortcut-action]')) {
     const action = e.target.dataset.shortcutAction;
-    const key = (e.target.value || '').trim();
-    if (!key) { e.target.value = shortcutsSettings[action] || SHORTCUT_KEYS[action]; return; }
-    // disallow duplicates (ignore case)
-    const used = Object.values(shortcutsSettings).map(k => k.toLowerCase());
-    if (used.includes(key.toLowerCase()) && used[0] !== key.toLowerCase()) {
-      e.target.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
-      return;
-    }
+    const fallback = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+    const key = (e.target.value || '').trim().toLowerCase();
+    if (!key || !/^[a-z0-9]$/.test(key)) { e.target.value = fallback; return; }
+    // disallow duplicates across other actions (ignore case)
+    const conflict = Object.entries(shortcutsSettings).some(([other, existing]) =>
+      other !== action && String(existing).toLowerCase() === key);
+    if (conflict) { e.target.value = fallback; return; }
     shortcutsSettings[action] = key;
     saveShortcutsSettings();
+    e.target.value = key;
     // update button titles
     const bid = { prepare: 'prepare', posted: 'posted', skip: 'skip', previous: 'previous-group' }[action];
-    const btn = $(bid);
+    const btn = bid ? $(bid) : null;
     if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
     renderShortcutSummary();
   }
@@ -79,6 +95,7 @@ const shortcutActions = {
   posted:   'posted',
   skip:     'skip',
   previous: 'previous-group',
+  autoNext: 'auto-next',
 };
 function loadShortcutInputs() {
   for (const [action, id] of Object.entries(shortcutActions)) {
@@ -90,16 +107,18 @@ function saveShortcutInputs() {
   for (const [action, id] of Object.entries(shortcutActions)) {
     const inp = $(`shortcut-${id}`);
     if (inp) {
+      const fallback = shortcutsSettings[action] || SHORTCUT_KEYS[action];
       const key = (inp.value || '').trim().toLowerCase();
-      if (!key || !/[1-4]/.test(key)) {
-        inp.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+      if (!key || !/^[a-z0-9]$/.test(key)) {
+        inp.value = fallback;
       } else {
-        const used = Object.values(shortcutsSettings).map(k => k.toLowerCase());
-        const already = used.indexOf(key) !== -1 && used[0] !== key;
-        if (already) inp.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+        const conflict = Object.entries(shortcutsSettings).some(([other, existing]) =>
+          other !== action && String(existing).toLowerCase() === key);
+        if (conflict) inp.value = fallback;
         else {
           shortcutsSettings[action] = key;
           saveShortcutsSettings();
+          inp.value = key;
           const btn = $(id);
           if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
           renderShortcutSummary();
@@ -111,12 +130,12 @@ function saveShortcutInputs() {
 const resetShortcutBtn = $('shortcut-reset');
 if (resetShortcutBtn) {
   resetShortcutBtn.addEventListener('click', () => {
-    for (const action of Object.keys(shortcutsSettings)) shortcutsSettings[action] = SHORTCUT_KEYS[action];
+    for (const action of Object.keys(SHORTCUT_KEYS)) shortcutsSettings[action] = SHORTCUT_KEYS[action];
     saveShortcutsSettings();
     loadShortcutInputs();
     ['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
       const btn = $(id);
-      if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${SHORTCUT_KEYS[id]})`;
+      if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${SHORTCUT_KEYS[BUTTON_ACTIONS[id]]})`;
     });
     renderShortcutSummary();
   });
@@ -496,6 +515,26 @@ $('auto-post').addEventListener('click', () => runQueueTask(async () => {
   }
 }, 'auto-post-status'));
 
+// R shortcut: prepare the next pending group in Chrome and submit it once it is ready.
+async function autoPostNext() {
+  const group = activeGroup();
+  const draft = state.adDraft ?? state.queue?.draft;
+  if (!state.ready || !group || !draft) {
+    $('queue-status').textContent = 'Select a saved post and keep a pending group in the queue first.';
+    return;
+  }
+  await runQueueTask(async () => {
+    $('queue-status').textContent = 'Preparing and posting to ' + group.name + '…';
+    const result = await workspaceRequest('auto-post-next', { draftId: draft.id, groupId: group.id });
+    state.queue = result.queue;
+    duplicateResult = undefined;
+    renderQueue();
+    const next = activeGroup();
+    $('queue-status').textContent = 'Submitted to ' + group.name + '.' +
+      (next ? ' Next pending group: ' + next.name + '.' : ' Queue complete.');
+  }, 'queue-status');
+}
+
 // set original title on each button so we can restore/re-show it later
 const buttonTitleMap = new Map();
 ['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
@@ -564,7 +603,8 @@ async function initialize() {
     ['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
       const btn = $(id);
       if (btn) {
-        const key = shortcutsSettings[id] || SHORTCUT_KEYS[id];
+        const action = BUTTON_ACTIONS[id];
+        const key = shortcutsSettings[action] || SHORTCUT_KEYS[action];
         btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
       }
     });
@@ -584,7 +624,7 @@ async function initialize() {
 function renderShortcutSummary() {
   const parts = [];
   for (const [action, key] of Object.entries(shortcutsSettings)) {
-    const label = { prepare: 'Post ads', posted: 'Mark as submitted', skip: 'Skip group', previous: 'Previous group' }[action];
+    const label = { prepare: 'Post ads', posted: 'Mark as submitted', skip: 'Skip group', previous: 'Previous group', autoNext: 'Post next automatically' }[action];
     parts.push(`${label}: ${key}`);
   }
   const summary = $('shortcut-summary');

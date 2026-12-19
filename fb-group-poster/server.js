@@ -263,6 +263,42 @@ const server = http.createServer(async (request, response) => {
           adInProgress = false;
         }
       }
+      if (pathname === '/api/workspace/auto-post-next' && request.method === 'POST' &&
+          request.headers['content-type']?.split(';')[0] === 'application/json') {
+        const { draftId, groupId } = (await parseBody(request)) ?? {};
+        if (adInProgress) return sendJson(response, 409, { error: 'A Facebook action is already running.' });
+        if (!isBrowserOpen()) return sendJson(response, 409, { error: 'Open the Chrome workspace first, then press R to post.' });
+        const workspace = readWorkspace();
+        const { queue } = workspace;
+        const draft = activeAd(workspace);
+        const group = queue?.groups.find((item) => item.status === 'Pending');
+        const photos = draft ? (draft.images ?? [draft.image]) : [];
+        if (!group || group.id !== groupId || draft?.id !== draftId ||
+            !validGroup(group) || !validDraft(draft) || !draft.description.trim() || !photos.length) {
+          return sendJson(response, 409, { error: 'The queue or selected post changed. Reload Groupbook before posting again.' });
+        }
+        adInProgress = true;
+        try {
+          const result = await prepareFacebookAd(group, draft, { submit: true });
+          if (!result.submitted) throw new Error('Facebook did not confirm the post. Check the open tab before retrying.');
+          const updated = readWorkspace();
+          const item = updated.queue?.groups.find((entry) => entry.id === group.id);
+          if (item && item.status === 'Pending') {
+            item.status = 'Submitted';
+            writeWorkspace(updated);
+          }
+          return sendJson(response, 200, { ...result, queue: readWorkspace().queue });
+        } catch (error) {
+          if (error.unconfirmed) {
+            return sendJson(response, 502, { error: error.message, unconfirmed: true, queue: readWorkspace().queue });
+          }
+          return sendJson(response, 502, { error: /^(page|locator|browserContext)\./.test(error.message)
+            ? 'Groupbook could not finish posting to Facebook. Check the Facebook tab before retrying.'
+            : error.message });
+        } finally {
+          adInProgress = false;
+        }
+      }
       if (pathname === '/api/workspace/pending-posts' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
         const { groupId } = (await parseBody(request)) ?? {};
