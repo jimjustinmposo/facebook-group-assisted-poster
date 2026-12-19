@@ -129,8 +129,42 @@ li { margin:7px 0; }
         </div>
         <p class="status" id="queue-status" role="status"></p>
       </section>
+
+      <!-- ── keyboard shortcuts settings ───────────────────────────────────── -->
+      <section class="panel" aria-labelledby="shortcuts-heading">
+        <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
+        <p class="help" style="margin: 0 0 12px;">One key per action. Conflicts are not allowed.</p>
+        <div class="fields" style="grid-template-columns: 1fr 1fr; gap: 12px 24px; margin-bottom: 12px;">
+          <div>
+            <label for="shortcut-prepare">Post ads</label>
+            <input type="text" id="shortcut-prepare" data-shortcut-action="prepare"
+              value="1" maxlength="1"
+              style="width: 32px; font-size: 1rem; text-transform: lowercase;">
+          </div>
+          <div>
+            <label for="shortcut-posted">Mark as submitted</label>
+            <input type="text" id="shortcut-posted" data-shortcut-action="posted"
+              value="2" maxlength="1"
+              style="width: 32px; font-size: 1rem; text-transform: lowercase;">
+          </div>
+          <div>
+            <label for="shortcut-skip">Skip group</label>
+            <input type="text" id="shortcut-skip" data-shortcut-action="skip"
+              value="3" maxlength="1"
+              style="width: 32px; font-size: 1rem; text-transform: lowercase;">
+          </div>
+          <div>
+            <label for="shortcut-previous">Previous group</label>
+            <input type="text" id="shortcut-previous" data-shortcut-action="previous"
+              value="4" maxlength="1"
+              style="width: 32px; font-size: 1rem; text-transform: lowercase;">
+          </div>
+        </div>
+        <button type="button" id="shortcut-reset" style="width: 100%; margin-top: 8px;">
+          Reset to defaults
+        </button>
+        <p id="shortcut-summary" class="help" style="margin: 8px 0 0; font-size: .9rem;"></p>
+      </section>
     </div>
-  </div>
-</main>
-</body>
+  </body>
 </html>

@@ -3,6 +3,125 @@
 const $ = (id) => document.getElementById(id);
 const state = { db: null, drafts: [], selected: null, adDraft: null, queue: null, busy: false, groups: [], ready: false };
 let duplicateResult;
+
+// ── keyboard shortcuts ──────────────────────────────────────────────
+const SHORTCUT_KEYS = {
+  prepare: '1',
+  posted:   '2',
+  skip:     '3',
+  previous: '4',
+};
+const shortcuts = Object.fromEntries(
+  Object.entries(SHORTCUT_KEYS).map(([action, key]) => [key, action])
+);
+let shortcutsSettings = JSON.parse(localStorage.getItem('groupbook-shortcuts') || JSON.stringify(SHORTCUT_KEYS));
+function saveShortcutsSettings() {
+  localStorage.setItem('groupbook-shortcuts', JSON.stringify(shortcutsSettings));
+}
+function resolveShortcut(key) {
+  for (const [action, k] of Object.entries(shortcutsSettings)) {
+    if (k === key) return action;
+  }
+  return null;
+}
+function isInputInFocus() {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  return false;
+}
+function triggerShortcut(action) {
+  // guard: ignore if any editable input has focus
+  if (isInputInFocus()) return;
+  // guard: ignore if busy
+  if (state.busy) return;
+  const buttonIds = { prepare: 'prepare', posted: 'posted', skip: 'skip', previous: 'previous-group' };
+  const btn = $(buttonIds[action]);
+  if (!btn || btn.disabled || btn.hidden) return;
+  btn.click();
+}
+document.addEventListener('keydown', (e) => {
+  // ignore modifier combos, repeats, IME
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing) return;
+  // ignore if typing in a form field
+  if (isInputInFocus()) return;
+  const action = resolveShortcut(e.key);
+  if (!action) return;
+  e.preventDefault();
+  triggerShortcut(action);
+});
+
+// reset to defaults when settings change
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.matches('[data-shortcut-action]')) {
+    const action = e.target.dataset.shortcutAction;
+    const key = (e.target.value || '').trim();
+    if (!key) { e.target.value = shortcutsSettings[action] || SHORTCUT_KEYS[action]; return; }
+    // disallow duplicates (ignore case)
+    const used = Object.values(shortcutsSettings).map(k => k.toLowerCase());
+    if (used.includes(key.toLowerCase()) && used[0] !== key.toLowerCase()) {
+      e.target.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+      return;
+    }
+    shortcutsSettings[action] = key;
+    saveShortcutsSettings();
+    // update button titles
+    const bid = { prepare: 'prepare', posted: 'posted', skip: 'skip', previous: 'previous-group' }[action];
+    const btn = $(bid);
+    if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
+    renderShortcutSummary();
+  }
+}, { passive: false });
+// ── shortcuts settings UI ───────────────────────────────────────────────
+const shortcutActions = {
+  prepare: 'prepare',
+  posted:   'posted',
+  skip:     'skip',
+  previous: 'previous-group',
+};
+function loadShortcutInputs() {
+  for (const [action, id] of Object.entries(shortcutActions)) {
+    const inp = $(`shortcut-${id}`);
+    if (inp) inp.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+  }
+}
+function saveShortcutInputs() {
+  for (const [action, id] of Object.entries(shortcutActions)) {
+    const inp = $(`shortcut-${id}`);
+    if (inp) {
+      const key = (inp.value || '').trim().toLowerCase();
+      if (!key || !/[1-4]/.test(key)) {
+        inp.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+      } else {
+        const used = Object.values(shortcutsSettings).map(k => k.toLowerCase());
+        const already = used.indexOf(key) !== -1 && used[0] !== key;
+        if (already) inp.value = shortcutsSettings[action] || SHORTCUT_KEYS[action];
+        else {
+          shortcutsSettings[action] = key;
+          saveShortcutsSettings();
+          const btn = $(id);
+          if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
+          renderShortcutSummary();
+        }
+      }
+    }
+  }
+}
+const resetShortcutBtn = $('shortcut-reset');
+if (resetShortcutBtn) {
+  resetShortcutBtn.addEventListener('click', () => {
+    for (const action of Object.keys(shortcutsSettings)) shortcutsSettings[action] = SHORTCUT_KEYS[action];
+    saveShortcutsSettings();
+    loadShortcutInputs();
+    ['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
+      const btn = $(id);
+      if (btn) btn.title = `${btn.dataset.originalTitle || ''} (${SHORTCUT_KEYS[id]})`;
+    });
+    renderShortcutSummary();
+  });
+}
+window.addEventListener('DOMContentLoaded', loadShortcutInputs);
 const photosFor = (draft) => draft.images ?? [draft.image];
 const groupUrl = (id) => 'https://www.facebook.com/groups/' + id + '/';
 const scanImport = takeScanImport();
@@ -377,6 +496,16 @@ $('auto-post').addEventListener('click', () => runQueueTask(async () => {
   }
 }, 'auto-post-status'));
 
+// set original title on each button so we can restore/re-show it later
+const buttonTitleMap = new Map();
+['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
+  const btn = $(id);
+  if (btn) {
+    buttonTitleMap.set(id, btn.title);
+    btn.dataset.originalTitle = btn.title;
+  }
+});
+
 $('prepare').addEventListener('click', () => runQueueTask(async () => {
   $('queue-status').textContent = 'Opening Facebook and adding the caption and photos…';
   const result = await workspaceRequest('post-ad', {
@@ -431,6 +560,15 @@ async function initialize() {
     renderDrafts();
     renderQueue();
     $('save').disabled = false;
+    // set initial button titles from saved shortcuts
+    ['prepare', 'posted', 'skip', 'previous-group'].forEach(id => {
+      const btn = $(id);
+      if (btn) {
+        const key = shortcutsSettings[id] || SHORTCUT_KEYS[id];
+        btn.title = `${btn.dataset.originalTitle || ''} (${key})`;
+      }
+    });
+    renderShortcutSummary();
     if (scanImport?.length) {
       $('import-groups').hidden = false;
       $('groups-status').textContent = scanImport.length + ' scanned links are ready. Select Save scanned links to add them to your saved list.';
@@ -441,6 +579,16 @@ async function initialize() {
   } catch {
     $('draft-status').textContent = 'Could not connect to the local database. Check that Groupbook is running and refresh.';
   }
+}
+
+function renderShortcutSummary() {
+  const parts = [];
+  for (const [action, key] of Object.entries(shortcutsSettings)) {
+    const label = { prepare: 'Post ads', posted: 'Mark as submitted', skip: 'Skip group', previous: 'Previous group' }[action];
+    parts.push(`${label}: ${key}`);
+  }
+  const summary = $('shortcut-summary');
+  if (summary) summary.textContent = parts.join(' · ');
 }
 
 initialize();
