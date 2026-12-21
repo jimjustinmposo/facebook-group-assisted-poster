@@ -62,11 +62,28 @@ function parseBody(request, limit = MAX_BODY) {
   });
 }
 
+// Lifetime totals of confirmed posts (PA) and skipped groups (S), stored in workspace.json.
+function countersOf(workspace) {
+  const stored = workspace?.counters ?? {};
+  const read = (field) => (Number.isInteger(stored[field]) && stored[field] > 0 ? stored[field] : 0);
+  return { posted: read('posted'), skipped: read('skipped') };
+}
+
+function bumpCounters(workspace, field, delta) {
+  const counters = countersOf(workspace);
+  counters[field] = Math.max(0, counters[field] + delta);
+  workspace.counters = counters;
+  return counters;
+}
+
 function readWorkspace() {
-  try { return JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8')); }
-  catch (error) {
+  try {
+    const workspace = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8'));
+    workspace.counters = countersOf(workspace);
+    return workspace;
+  } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    return { drafts: [], groups: readGroups(), queue: null };
+    return { drafts: [], groups: readGroups(), queue: null, counters: { posted: 0, skipped: 0 } };
   }
 }
 
@@ -106,6 +123,7 @@ function mergeById(existing, incoming) {
 
 function writeWorkspace(workspace) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  workspace.counters = countersOf(workspace);
   const temporary = WORKSPACE_FILE + '.tmp';
   fs.writeFileSync(temporary, JSON.stringify(workspace));
   fs.renameSync(temporary, WORKSPACE_FILE);
@@ -176,7 +194,9 @@ async function updateWorkspace(request, response, operation) {
     return sendJson(response, 400, { error: 'The local database could not save this data.' });
   }
   writeWorkspace(workspace);
-  return sendJson(response, 200, ['groups', 'scan-groups'].includes(operation) ? { groups: workspace.groups } : { saved: true });
+  return sendJson(response, 200, ['groups', 'scan-groups'].includes(operation)
+    ? { groups: workspace.groups }
+    : { saved: true, counters: workspace.counters });
 }
 
 async function fetchFacebookGroups(accessToken) {
@@ -241,6 +261,25 @@ const server = http.createServer(async (request, response) => {
           return sendJson(response, 202, browserScan);
         }
       }
+      if (pathname === '/api/workspace/counter' && request.method === 'POST' &&
+          request.headers['content-type']?.split(';')[0] === 'application/json') {
+        const { field, delta, reset } = (await parseBody(request)) ?? {};
+        if (adInProgress && reset === true) {
+          return sendJson(response, 409, { error: 'Wait for the current Facebook action to finish before resetting the counters.' });
+        }
+        const workspace = readWorkspace();
+        let counters;
+        if (reset === true) {
+          counters = { posted: 0, skipped: 0 };
+          workspace.counters = counters;
+        } else if (['posted', 'skipped'].includes(field) && Number.isInteger(delta) && Math.abs(delta) <= 1) {
+          counters = bumpCounters(workspace, field, delta);
+        } else {
+          return sendJson(response, 400, { error: 'The posting counters could not be updated.' });
+        }
+        writeWorkspace(workspace);
+        return sendJson(response, 200, { counters });
+      }
       if (pathname === '/api/workspace/reset-queue' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
         await parseBody(request);
@@ -249,7 +288,7 @@ const server = http.createServer(async (request, response) => {
         if (!workspace.queue) return sendJson(response, 409, { error: 'Create a posting queue before resetting its groups.' });
         workspace.queue.groups = workspace.queue.groups.map((group) => ({ ...group, status: 'Pending' }));
         writeWorkspace(workspace);
-        return sendJson(response, 200, { queue: workspace.queue });
+        return sendJson(response, 200, { queue: workspace.queue, counters: workspace.counters });
       }
       if (pathname === '/api/workspace/auto-post' && request.method === 'POST' &&
           request.headers['content-type']?.split(';')[0] === 'application/json') {
@@ -264,9 +303,11 @@ const server = http.createServer(async (request, response) => {
           const result = await submitOpenAds(postingQueue, (groupId) => {
             const workspace = readWorkspace();
             workspace.queue.groups.find((group) => group.id === groupId).status = 'Submitted';
+            bumpCounters(workspace, 'posted', 1);
             writeWorkspace(workspace);
           });
-          return sendJson(response, 200, { ...result, queue: readWorkspace().queue });
+          const latest = readWorkspace();
+          return sendJson(response, 200, { ...result, queue: latest.queue, counters: latest.counters });
         } finally {
           adInProgress = false;
         }
@@ -295,19 +336,22 @@ const server = http.createServer(async (request, response) => {
           const item = updated.queue?.groups.find((entry) => entry.id === group.id);
           if (item && item.status === 'Pending') {
             item.status = 'Submitted';
+            bumpCounters(updated, 'posted', 1);
             writeWorkspace(updated);
           }
           writeAttempt({ ...attempt, outcome: 'submitted', stage: 'confirmed', captionMatches: result.captionMatches, attachments: result.attachments });
-          return sendJson(response, 200, { ...result, queue: readWorkspace().queue });
+          const latest = readWorkspace();
+          return sendJson(response, 200, { ...result, queue: latest.queue, counters: latest.counters });
         } catch (error) {
           writeAttempt({ ...attempt, outcome: error.unconfirmed ? 'unconfirmed' : 'failed',
             stage: error.stage || 'unknown', message: error.message, details: error.details ?? null });
+          const latest = readWorkspace();
           if (error.unconfirmed) {
-            return sendJson(response, 502, { error: error.message, stage: error.stage, unconfirmed: true, queue: readWorkspace().queue });
+            return sendJson(response, 502, { error: error.message, stage: error.stage, unconfirmed: true, queue: latest.queue, counters: latest.counters });
           }
           return sendJson(response, 502, { error: /^(page|locator|browserContext)\./.test(error.message)
             ? 'Groupbook could not finish posting to Facebook. Check the Facebook tab before retrying.'
-            : error.message, stage: error.stage });
+            : error.message, stage: error.stage, queue: latest.queue, counters: latest.counters });
         } finally {
           adInProgress = false;
         }
@@ -338,7 +382,7 @@ const server = http.createServer(async (request, response) => {
           updated.groups = (updated.groups ?? []).filter((item) => item.id.toLowerCase() !== group.id.toLowerCase());
           writeWorkspace(updated);
           return sendJson(response, 200, {
-            queue: updated.queue, groups: updated.groups, unfollowed, warning,
+            queue: updated.queue, groups: updated.groups, unfollowed, warning, counters: updated.counters,
             removed: { id: group.id, name: group.name },
           });
         } finally {

@@ -231,6 +231,9 @@ test('local group API and scan validation', async (suite) => {
       };
       queue.groups.push({ id: 'second-scan', name: 'Second scan', status: 'Pending' });
       assert.equal((await fetch(base + '/api/workspace/queue', options(queue))).status, 200);
+      const workspaceBefore = await (await fetch(base + '/api/workspace')).json();
+      const pendingBefore = new Set(workspaceBefore.queue.groups
+        .filter(({ status }) => status === 'Pending').map(({ id }) => id));
       openTabs.push({ url: () => 'http://127.0.0.1:3000/' }, makeTab('not-in-queue', caption),
         makeTab('first-scan', 'Different draft'), makeTab('first-scan', caption),
         makeTab('second-scan', caption), makeTab('without-post-button', caption, false));
@@ -242,6 +245,11 @@ test('local group API and scan validation', async (suite) => {
       assert.equal(batchResult.submitted, 4);
       assert.equal(batchResult.skipped, 1);
       assert.ok(batchResult.queue.groups.every(({ status }) => status === 'Submitted'));
+      const confirmed = batchResult.queue.groups
+        .filter(({ id, status }) => pendingBefore.has(id) && status === 'Submitted').length;
+      assert.ok(confirmed > 0, 'auto post confirmed at least one new group');
+      assert.equal(batchResult.counters.posted, workspaceBefore.counters.posted + confirmed,
+        'every group auto-posted successfully adds 1 to PA');
 
       const deleteDraft = async (id) => {
         const response = await fetch(base + '/api/workspace/delete-draft', options({ id }));

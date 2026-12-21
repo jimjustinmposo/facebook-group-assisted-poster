@@ -164,6 +164,14 @@ test('automatic R shortcut posting endpoint', async (suite) => {
   const autoPostNext = (draftId, groupId) =>
     fetch(`${base}/api/workspace/auto-post-next`, options({ draftId, groupId }));
   const readAttempt = () => JSON.parse(fs.readFileSync(path.join(dataDirectory, 'last-post-attempt.json'), 'utf8'));
+  const countersNow = async () => (await readWorkspace()).counters;
+  const counterRequest = (field, delta) =>
+    fetch(`${base}/api/workspace/counter`, options({ field, delta }));
+  const setQueueStatus = async (groupId, status) => {
+    const queue = structuredClone((await readWorkspace()).queue);
+    queue.groups.find((group) => group.id === groupId).status = status;
+    await save('queue', queue);
+  };
 
   const photo = { data: 'data:image/png;base64,AAAA', name: 'front.png' };
   const draft = { id: 'r-draft', description: 'R shortcut listing', price: '9.50', currency: 'AED', images: [photo, { ...photo, name: 'back.png' }] };
@@ -186,6 +194,10 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(response.status, 409);
     assert.match((await response.json()).error, /chrome workspace/i);
     assert.equal(counters.newPages, 0, 'no Facebook tab is opened');
+  });
+
+  await suite.test('starts with empty counters', async () => {
+    assert.deepEqual(await countersNow(), { posted: 0, skipped: 0 });
   });
 
   await suite.test('opens the Chrome workspace once', async () => {
@@ -219,6 +231,7 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     const remaining = afterSecond.queue.groups.filter((group) => group.status === 'Pending');
     assert.equal(remaining.length, groups.length - 2, 'each keypress posts exactly one group');
     assert.equal(counters.postClicks, 2);
+    assert.deepEqual(afterSecond.counters, { posted: 2, skipped: 0 }, 'each confirmed post adds 1 to PA');
     const attempt = readAttempt();
     assert.equal(attempt.outcome, 'submitted');
     assert.equal(attempt.stage, 'confirmed');
@@ -273,6 +286,7 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     resetBehavior();
     behavior.postClickHangs = true;
     const target = await pendingGroup();
+    const beforeCounters = await countersNow();
     const response = await autoPostNext(draft.id, target.id);
     assert.equal(response.status, 502);
     const result = await response.json();
@@ -281,6 +295,7 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     assert.equal(counters.postClicks, 1, 'exactly one click, no automatic retry');
     const workspace = await readWorkspace();
     assert.equal(workspace.queue.groups.find((group) => group.id === target.id).status, 'Pending');
+    assert.deepEqual(workspace.counters, beforeCounters, 'an unconfirmed post never counts');
     const attempt = readAttempt();
     assert.equal(attempt.outcome, 'unconfirmed');
     assert.equal(attempt.stage, 'confirm');
@@ -380,6 +395,89 @@ test('automatic R shortcut posting endpoint', async (suite) => {
     const workspace = await readWorkspace();
     assert.ok(!workspace.queue.groups.some((group) => group.id === target.id), 'group left the queue anyway');
     assert.ok(!workspace.groups.some((group) => group.id.toLowerCase() === target.id.toLowerCase()), 'group left the saved links anyway');
+  });
+
+  await suite.test('adds PA for a marked submission and S for a skip', async () => {
+    resetBehavior();
+    const extra = ['counter-one', 'counter-two', 'counter-three']
+      .map((id) => ({ id, name: id.replace('-', ' ') }));
+    const current = await readWorkspace();
+    await save('groups', [...current.groups, ...extra]);
+    await save('queue', {
+      ...current.queue,
+      groups: [...current.queue.groups, ...extra.map((group) => ({ ...group, status: 'Pending' }))],
+    });
+    const before = await countersNow();
+    const target = await pendingGroup();
+    await setQueueStatus(target.id, 'Submitted');
+    const marked = await (await counterRequest('posted', 1)).json();
+    assert.deepEqual(marked.counters, { posted: before.posted + 1, skipped: before.skipped });
+    const nextTarget = await pendingGroup();
+    assert.ok(nextTarget && nextTarget.id !== target.id, 'a group remains to skip');
+    await setQueueStatus(nextTarget.id, 'Skipped');
+    const skipped = await (await counterRequest('skipped', 1)).json();
+    assert.deepEqual(skipped.counters, { posted: before.posted + 1, skipped: before.skipped + 1 });
+    const disk = JSON.parse(fs.readFileSync(path.join(dataDirectory, 'workspace.json'), 'utf8'));
+    assert.deepEqual(disk.counters, skipped.counters, 'the counters are written to workspace.json');
+  });
+
+  await suite.test('Previous group undo takes the count back down, never below zero', async () => {
+    const before = await countersNow();
+    const workspace = await readWorkspace();
+    const skippedGroup = workspace.queue.groups.find((group) => group.status === 'Skipped');
+    assert.ok(skippedGroup, 'the previous test skipped a group');
+    await setQueueStatus(skippedGroup.id, 'Pending');
+    const undone = await (await counterRequest('skipped', -1)).json();
+    assert.deepEqual(undone.counters, { posted: before.posted, skipped: Math.max(0, before.skipped - 1) });
+    let guard = 0;
+    while ((await countersNow()).skipped > 0 && guard < 50) {
+      await counterRequest('skipped', -1);
+      guard += 1;
+    }
+    const clamped = await (await counterRequest('skipped', -1)).json();
+    assert.equal(clamped.counters.skipped, 0, 'the counter never goes below zero');
+  });
+
+  await suite.test('keeps the counters when the queue is reset and when a group is removed', async () => {
+    const before = await countersNow();
+    const reset = await (await fetch(`${base}/api/workspace/reset-queue`, options({}))).json();
+    assert.deepEqual(reset.counters, before, 'Reset queue keeps the totals');
+    const target = await pendingGroup();
+    const response = await fetch(`${base}/api/workspace/remove-group`, options({ groupId: target.id }));
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    assert.equal(result.unfollowed, true);
+    assert.deepEqual(result.counters, before, 'Remove and unfollow keeps the totals');
+  });
+
+  await suite.test('rejects invalid counter updates', async () => {
+    const before = await countersNow();
+    assert.equal((await counterRequest('removed', 1)).status, 400);
+    assert.equal((await counterRequest('posted', 5)).status, 400);
+    assert.equal((await counterRequest('posted', '1')).status, 400);
+    assert.deepEqual(await countersNow(), before, 'a rejected update changes nothing');
+  });
+
+  await suite.test('resets both counters to zero and saves it', async () => {
+    await counterRequest('posted', 1);
+    await counterRequest('skipped', 1);
+    const active = await countersNow();
+    assert.ok(active.posted > 0 && active.skipped > 0, 'the counters hold values before the reset');
+    const response = await fetch(`${base}/api/workspace/counter`, options({ reset: true }));
+    assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+    assert.deepEqual((await response.json()).counters, { posted: 0, skipped: 0 });
+    assert.deepEqual(await countersNow(), { posted: 0, skipped: 0 });
+    const disk = JSON.parse(fs.readFileSync(path.join(dataDirectory, 'workspace.json'), 'utf8'));
+    assert.deepEqual(disk.counters, { posted: 0, skipped: 0 }, 'the reset is written to workspace.json');
+  });
+
+  await suite.test('loads an older workspace file without counters as zeros', async () => {
+    fs.writeFileSync(path.join(dataDirectory, 'workspace.json'),
+      JSON.stringify({ drafts: [], groups: [], queue: null }));
+    assert.deepEqual(await countersNow(), { posted: 0, skipped: 0 });
+    await save('groups', [{ id: 'legacy-group', name: 'Legacy group' }]);
+    const disk = JSON.parse(fs.readFileSync(path.join(dataDirectory, 'workspace.json'), 'utf8'));
+    assert.deepEqual(disk.counters, { posted: 0, skipped: 0 }, 'the next save persists the counters');
   });
 });
 

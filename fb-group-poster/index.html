@@ -37,6 +37,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .help, .empty { color:var(--muted); font-size:.94rem; }
 .status { margin:10px 0 0; overflow-wrap:anywhere; }
 .status:empty { display:none; }
+#posting-counter { font-weight:700; letter-spacing:.01em; }
+#reset-counters { font-size:.8rem; font-weight:600; padding:2px 10px; margin-left:10px; }
 .drafts { display:grid; gap:10px; }
 .draft { display:grid; grid-template-columns:66px minmax(0,1fr) auto; gap:12px; align-items:center; border:1px solid var(--line); padding:9px; border-radius:10px; }
 .draft[aria-current=true] { border-color:var(--green); background:#f3f8f4; }
@@ -128,6 +130,9 @@ li { margin:7px 0; }
             <button type="button" id="remove-group" disabled title="Remove this group from Groupbook and unfollow it on Facebook">Remove &amp; unfollow</button>
           </div>
         </div>
+        <p class="status" id="posting-counter" role="status" hidden>
+          <span id="posting-counter-value"></span><button type="button" id="reset-counters">Reset</button>
+        </p>
         <p class="status" id="queue-status" role="status"></p>
       </section>
 

@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const state = { db: null, drafts: [], selected: null, adDraft: null, queue: null, busy: false, groups: [], ready: false };
+const state = { db: null, drafts: [], selected: null, adDraft: null, queue: null, busy: false, groups: [], ready: false, counters: { posted: 0, skipped: 0 } };
 let duplicateResult;
 
 // ── keyboard shortcuts ──────────────────────────────────────────────
@@ -350,13 +350,30 @@ function renderDuplicateCheck(group) {
 }
 
 let renderedQueue;
+function renderCounters() {
+  const node = $('posting-counter');
+  if (!node) return;
+  const counters = state.counters ?? { posted: 0, skipped: 0 };
+  const value = $('posting-counter-value');
+  if (value) value.textContent = 'PA: ' + counters.posted + ' · S: ' + counters.skipped;
+  node.hidden = !state.queue;
+  const reset = $('reset-counters');
+  if (reset) reset.disabled = state.busy || !state.queue;
+}
+async function bumpCounter(field, delta) {
+  const result = await workspaceRequest('counter', { field, delta });
+  state.counters = result.counters ?? state.counters;
+  renderCounters();
+}
 function renderQueue() {
+  renderCounters();
   const { queue, busy } = state;
   const group = activeGroup();
   const previous = previousGroup();
   const list = $('queue-list');
   const actions = $('queue-actions');
   const status = $('queue-status');
+  const counter = $('posting-counter');
   $('queue-empty').hidden = Boolean(queue);
   list.hidden = !queue;
   actions.hidden = !group && !previous;
@@ -375,7 +392,7 @@ function renderQueue() {
   renderDuplicateCheck(group);
   if (renderedQueue === queue) return;
   renderedQueue = queue;
-  list.after(actions, status);
+  list.after(actions, counter, status);
   list.replaceChildren();
   if (!queue) return;
   for (const item of queue.groups) {
@@ -383,7 +400,7 @@ function renderQueue() {
     row.textContent = item.name + ' · ' + item.status;
     if (item === group) {
       row.setAttribute('aria-current', 'step');
-      row.append(actions, status);
+      row.append(actions, counter, status);
     }
     list.append(row);
   }
@@ -392,8 +409,9 @@ function renderQueue() {
 }
 
 async function saveQueue(queue) {
-  await workspaceRequest('queue', queue);
+  const result = await workspaceRequest('queue', queue);
   state.queue = queue;
+  state.counters = result.counters ?? state.counters;
   duplicateResult = undefined;
 }
 
@@ -401,6 +419,9 @@ async function updateGroup(status) {
   const next = structuredClone(state.queue);
   next.groups.find((group) => group.id === activeGroup().id).status = status;
   await saveQueue(next);
+  if (status === 'Submitted' || status === 'Skipped') {
+    await bumpCounter(status === 'Submitted' ? 'posted' : 'skipped', 1);
+  }
   $('queue-status').textContent = activeGroup() ? 'Ready for the next group.' : 'Queue complete.';
 }
 
@@ -488,8 +509,9 @@ const scanGroups = () => runQueueTask(async () => {
 
 $('scan-groups').addEventListener('click', scanGroups);
 $('refresh-groups').addEventListener('click', () => runQueueTask(async () => {
-  const { queue } = await workspaceRequest('reset-queue', {});
+  const { queue, counters } = await workspaceRequest('reset-queue', {});
   state.queue = queue;
+  if (counters) state.counters = counters;
   duplicateResult = undefined;
   $('queue-status').textContent = '';
   $('groups-status').textContent = 'All ' + queue.groups.length + ' groups are back to Pending.';
@@ -504,6 +526,7 @@ $('auto-post').addEventListener('click', () => runQueueTask(async () => {
   $('auto-post-status').textContent = 'Checking open Facebook group tabs and submitting drafts one at a time…';
   const result = await workspaceRequest('auto-post', {});
   state.queue = result.queue;
+  if (result.counters) state.counters = result.counters;
   duplicateResult = undefined;
   $('queue-status').textContent = '';
   if (result.unconfirmed?.length) {
@@ -528,6 +551,7 @@ async function autoPostNext() {
     $('queue-status').textContent = 'Preparing and posting to ' + group.name + '…';
     const result = await workspaceRequest('auto-post-next', { draftId: draft.id, groupId: group.id });
     state.queue = result.queue;
+    if (result.counters) state.counters = result.counters;
     duplicateResult = undefined;
     renderQueue();
     const next = activeGroup();
@@ -563,6 +587,8 @@ $('previous-group').addEventListener('click', () => runQueueTask(async () => {
   const next = structuredClone(state.queue);
   next.groups.find((group) => group.id === previous.id).status = 'Pending';
   await saveQueue(next);
+  if (previous.status === 'Submitted') await bumpCounter('posted', -1);
+  else if (previous.status === 'Skipped') await bumpCounter('skipped', -1);
   $('queue-status').textContent = previous.name + ' is back to Pending.';
 }));
 $('remove-group').addEventListener('click', () => runQueueTask(async () => {
@@ -571,6 +597,7 @@ $('remove-group').addEventListener('click', () => runQueueTask(async () => {
   $('queue-status').textContent = 'Removing ' + group.name + ' and unfollowing it on Facebook…';
   const result = await workspaceRequest('remove-group', { groupId: group.id });
   state.queue = result.queue;
+  if (result.counters) state.counters = result.counters;
   showGroupLinks(result.groups);
   duplicateResult = undefined;
   renderQueue();
@@ -578,6 +605,12 @@ $('remove-group').addEventListener('click', () => runQueueTask(async () => {
   $('queue-status').textContent = result.warning
     ? group.name + ' was removed from Groupbook, but the unfollow was not confirmed: ' + result.warning
     : group.name + ' was removed and unfollowed.' + (next ? ' Next pending group: ' + next.name + '.' : ' Queue complete.');
+}));
+$('reset-counters').addEventListener('click', () => runQueueTask(async () => {
+  const result = await workspaceRequest('counter', { reset: true });
+  state.counters = result.counters ?? { posted: 0, skipped: 0 };
+  renderCounters();
+  $('queue-status').textContent = 'Posting counters reset to PA: 0 · S: 0.';
 }));
 
 async function migrateBrowserStorage() {
@@ -603,9 +636,10 @@ async function initialize() {
   try { await migrateBrowserStorage(); }
   catch { migrationFailed = true; }
   try {
-    const { drafts, groups, queue, activeDraftId } = await workspaceRequest();
+    const { drafts, groups, queue, activeDraftId, counters } = await workspaceRequest();
     state.drafts = drafts;
     state.queue = queue;
+    if (counters) state.counters = counters;
     state.ready = true;
     showGroupLinks(groups);
     const previous = state.drafts.find((draft) => draft.id === (activeDraftId ?? queue?.draft?.id));
