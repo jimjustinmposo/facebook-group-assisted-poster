@@ -570,15 +570,9 @@ const buttonTitleMap = new Map();
   }
 });
 
-$('prepare').addEventListener('click', () => runQueueTask(async () => {
-  $('queue-status').textContent = 'Opening Facebook and adding the caption and photos…';
-  const result = await workspaceRequest('post-ad', {
-    draftId: (state.adDraft ?? state.queue.draft).id, groupId: activeGroup().id,
-  });
-  $('queue-status').textContent = result.photoCount + ' photo(s) added. ' + (result.captionMatches
-    ? 'Review the draft and publish it in Facebook.'
-    : 'Facebook may have changed the caption formatting. Compare it with the saved description before publishing.');
-}));
+// Post ads runs the same prepare-and-submit path as the R shortcut: it opens the group,
+// fills the composer, attaches the photos, waits for Facebook and clicks Post once.
+$('prepare').addEventListener('click', () => autoPostNext());
 $('posted').addEventListener('click', () => runQueueTask(() => updateGroup('Submitted')));
 $('skip').addEventListener('click', () => runQueueTask(() => updateGroup('Skipped')));
 $('previous-group').addEventListener('click', () => runQueueTask(async () => {

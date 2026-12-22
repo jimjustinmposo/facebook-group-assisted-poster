@@ -316,7 +316,7 @@ const server = http.createServer(async (request, response) => {
           request.headers['content-type']?.split(';')[0] === 'application/json') {
         const { draftId, groupId } = (await parseBody(request)) ?? {};
         if (adInProgress) return sendJson(response, 409, { error: 'A Facebook action is already running.' });
-        if (!isBrowserOpen()) return sendJson(response, 409, { error: 'Open the Chrome workspace first, then press R to post.' });
+        if (!isBrowserOpen()) return sendJson(response, 409, { error: 'Open the Chrome workspace first, then press Post ads or R to post.' });
         const workspace = readWorkspace();
         const { queue } = workspace;
         const draft = activeAd(workspace);
